@@ -1,0 +1,4 @@
+# Файловете са за Windows: пазят се точно както са (UTF-8 с BOM, край на ред CRLF)
+*.ps1 -text
+*.bat -text
+README.txt -text

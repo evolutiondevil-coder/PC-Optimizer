@@ -1,0 +1,7 @@
+# Прави ги самата програма, когато се пуска от тази папка - лични са и не се качват
+PCOptimizer-report-*
+PCOptimizer-diagnostic-*
+PCOptimizer-log-*
+Drivers/
+Backup/
+*.zip
