@@ -89,7 +89,7 @@ $ErrorActionPreference = 'Continue'
 #  Настройки
 # ============================================================================
 $script:AppName        = 'PC Optimizer'
-$script:AppVersion     = '4.1.3'
+$script:AppVersion     = '4.2.1'
 $script:AppDir         = Join-Path $env:ProgramData 'PCOptimizer'
 $script:ReportDir      = Join-Path $script:AppDir 'Reports'
 $script:StateFile      = Join-Path $script:AppDir 'state.json'
@@ -4659,6 +4659,24 @@ function Invoke-SelfTest {
             $null = [scriptblock]::Create((Get-GameWatchText))
             $gs = Get-GameSchemeChoices
             ('{0} | схеми за избор: {1} | разпознати от Windows игри: {2} | известия: {3}' -f $(if ((Get-GameConfig).Enabled) { 'включен' } else { 'изключен' }), (@($gs.Opts).Count - 1), @(Get-GameKnownList).Count, $(switch (Get-GameToastNow) { 'on' { 'могат да се спират с проверка' } 'off' { 'спрени са' } default { 'Windows не казва' } }))
+        }
+        'Цветове на монитора (само четене)' = {
+            if (-not (Initialize-ColorNative)) { throw 'частта на C# не се зарежда' }
+            $null = [scriptblock]::Create((Get-ColorWatchText))
+            $cs = @(Get-ColorScreens (Get-ColorConfig))
+            $cw = @(Get-ColorWatchProcs).Count
+            ('{0} | екрани: {1} | програма отзад: {2}' -f $(if ((Get-ColorConfig).Enabled) { 'запазени цветове' } else { 'стандартни цветове' }), (@($cs | ForEach-Object { '{0} (крива: {1}, данни: {2}{3})' -f $_.Name, $(if ($_.Works) { 'да' } else { 'НЕ' }), $(if ($_.Edid.Ok) { 'да' } else { 'не' }), $(if ($_.Hdr) { ', HDR' } else { '' }) }) -join ', '), $(if ($cw -gt 0) { 'работи' } else { 'няма' }))
+        }
+        'Програми отзад (само четене)' = {
+            $o = @()
+            foreach ($nm in @($script:StatsTaskName, $script:GameTaskName, $script:ColorTaskName, $script:ThemeTaskName, $script:ContinueTaskName, $script:MeasureTaskName, $script:Win11TaskName)) {
+                $tk = Get-ScheduledTask -TaskName $nm -ErrorAction SilentlyContinue
+                if (-not $tk) { continue }
+                $how = 'с видим прозорец'; if (Test-HiddenTask $nm) { $how = 'през conhost' }
+                $o += ('{0}: {1}, {2}' -f ($nm -replace '^PCOptimizer ', ''), $how, $tk.State)
+            }
+            if ($o.Count -eq 0) { $o = @('няма включени') }
+            $o -join ' | '
         }
         'Преди и след (само четене)' = { ('записани измервания: {0} | стартирания в дневника: {1}' -f @(Read-CompareList $script:CompareFile).Count, @(Get-BootHistory 12).Count) }
         'Защо е бавен (броячи)' = {
@@ -11409,6 +11427,7 @@ function New-DiagPackage {
         $n = 0
         foreach ($f in @(Get-ChildItem -LiteralPath $script:DiagDir -Filter 'session-*.log' -File -ErrorAction SilentlyContinue | Sort-Object -Property Name -Descending | Select-Object -First 8)) { if (Add-DiagFile $f.FullName (Join-Path $stage ('PCOptimizer\' + $f.Name)) 3000) { $n++ } }
         foreach ($f in @($script:LogFile, ($script:LogFile + '.old'))) { if (Test-Path -LiteralPath $f) { [void](Add-DiagFile $f (Join-Path $stage ('PCOptimizer\' + (Split-Path -Leaf $f)))) } }
+        foreach ($f in @((Join-Path $env:TEMP 'PCOptimizer-ScreenColors.log'), (Join-Path $env:TEMP 'PCOptimizer-GameMode.log'), (Join-Path $env:TEMP 'PCOptimizer-DesktopStats.log'), $script:ColorCfgFile, $script:GameCfgFile)) { if ($f -and (Test-Path -LiteralPath $f)) { [void](Add-DiagFile $f (Join-Path $stage ('PCOptimizer\' + (Split-Path -Leaf $f)))) } }
         $sum.Add(('Логове на програмата: {0}' -f $n))
 
         # логовете на winget и инсталаторите от последната седмица
@@ -12001,6 +12020,53 @@ function Start-AppUpdatesFlow {
 }
 
 # ============================================================================
+#  ПРОГРАМИТЕ ОТЗАД (брояч, режим за игри, цветове, тъмен режим по час) ТРЪГВАТ СКРИТИ
+#  В Windows 11 конзолните програми по подразбиране се отварят в Windows Terminal. Той показва прозореца,
+#  преди PowerShell да стигне до „-WindowStyle Hidden“, и при всяко влизане в Windows оставаше празен черен
+#  прозорец. Пуснати през conhost.exe, програмите си имат своя конзола и тя се скрива както трябва.
+# ============================================================================
+function New-HiddenTaskAction {
+    param([string]$Arguments)
+    $conhost = Join-Path $env:windir 'System32\conhost.exe'
+    if (Test-Path -LiteralPath $conhost) { return (New-ScheduledTaskAction -Execute $conhost -Argument ('powershell.exe ' + $Arguments)) }
+    return (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $Arguments)
+}
+
+function Test-HiddenTask {
+    # Има ли я задачата и по новия начин ли тръгва
+    param([string]$Name)
+    $t = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    if (-not $t) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $env:windir 'System32\conhost.exe'))) { return $true }
+    return ([string]@($t.Actions)[0].Execute -match 'conhost\.exe"?$')
+}
+
+function Start-HiddenTask {
+    # Докато старата още се води „Running“, Windows подминава новото пускане
+    param([string]$Name)
+    for ($i = 0; $i -lt 12; $i++) {
+        if ([string](Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue).State -ne 'Running') { break }
+        Wait-Ui 250
+    }
+    Start-ScheduledTask -TaskName $Name -ErrorAction Stop
+}
+
+function Repair-HiddenTask {
+    # Останала от по-стара версия задача: сменя се само начинът на пускане; часовете и потребителят остават
+    param([string[]]$Names)
+    foreach ($n in $Names) {
+        try {
+            $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
+            if (-not $t -or (Test-HiddenTask $n)) { continue }
+            $a = [string]@($t.Actions)[0].Arguments
+            if ($a -notmatch '-File ') { continue }
+            Set-ScheduledTask -TaskName $n -Action (New-HiddenTaskAction $a) -ErrorAction Stop | Out-Null
+            Write-Log ('Задачата „' + $n + '“ вече тръгва скрита') 'INFO'
+        } catch { Write-Log ('Задача ' + $n + ': ' + $_.Exception.Message) 'WARN' }
+    }
+}
+
+# ============================================================================
 #  ТЪМЕН И СВЕТЪЛ РЕЖИМ: поотделно за частите на Windows, за всеки браузър и
 #  за програмите, които имат собствена настройка. Прилага се веднага.
 #  Преди промяна на файл с настройки се пази копие (*.pcoptimizer.bak).
@@ -12236,14 +12302,14 @@ function Set-ThemeSchedule {
     $dark = [int]$Value; $light = 7
     # обикновен, четим файл в папката на програмата - кодирани команди карат антивирусните да се съмняват
     Write-TextFileAtomic -Path $script:ThemeSchedScript -Text ('# PC Optimizer - сменя тъмния и светлия режим на Windows според часа' + "`r`n" + (Get-ThemeScheduleScript -DarkHour $dark -LightHour $light))
-    $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script:ThemeSchedScript)
+    $act = New-HiddenTaskAction ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script:ThemeSchedScript)
     $trg = @((New-ScheduledTaskTrigger -Daily -At ([datetime]::Today.AddHours($dark))), (New-ScheduledTaskTrigger -Daily -At ([datetime]::Today.AddHours($light))), (New-ScheduledTaskTrigger -AtLogOn -User ('{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME)))
     $pr = New-ScheduledTaskPrincipal -UserId ('{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME) -LogonType Interactive -RunLevel Limited
     $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
     Register-ScheduledTask -TaskName $script:ThemeTaskName -Action $act -Trigger $trg -Principal $pr -Settings $set -Description ('PC Optimizer: тъмен режим от {0}:00 до {1}:00' -f $dark, $light) -Force -ErrorAction Stop | Out-Null
     ConvertTo-Json -InputObject ([ordered]@{ Dark = $dark; Light = $light }) | Set-Content -LiteralPath $script:ThemeSchedFile -Encoding UTF8
     # веднага според часа
-    try { Start-ScheduledTask -TaskName $script:ThemeTaskName -ErrorAction Stop } catch { }
+    try { Start-HiddenTask $script:ThemeTaskName } catch { }
 }
 
 # ---------------------------------------------------------------- проверка какво има на компютъра
@@ -12787,7 +12853,7 @@ function Register-StatsWidgetTask {
     # права) и като отделна програма, а не като част от PC Optimizer
     $arg = ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script:StatsFile)
     $user = ('{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME)
-    $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+    $act = New-HiddenTaskAction $arg
     $trg = New-ScheduledTaskTrigger -AtLogOn -User $user
     $pr = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
@@ -12803,7 +12869,7 @@ function Enable-StatsWidget {
     Stop-StatsWidgetProcs
     Set-Content -LiteralPath $script:StatsFile -Value $script:StatsWidgetCode -Encoding UTF8 -ErrorAction Stop
     Register-StatsWidgetTask
-    Start-ScheduledTask -TaskName $script:StatsTaskName -ErrorAction Stop
+    Start-HiddenTask $script:StatsTaskName
 }
 
 function Disable-StatsWidget {
@@ -12828,8 +12894,7 @@ function Sync-StatsWidget {
     }
     $same = $false
     try { $same = ((Test-Path -LiteralPath $script:StatsFile) -and ((Get-Content -LiteralPath $script:StatsFile -Raw -Encoding UTF8) -eq ($script:StatsWidgetCode + [Environment]::NewLine))) } catch { }
-    $task = Get-ScheduledTask -TaskName $script:StatsTaskName -ErrorAction SilentlyContinue
-    if ($hadRun -or -not $same -or -not $task) { Enable-StatsWidget }
+    if ($hadRun -or -not $same -or -not (Test-HiddenTask $script:StatsTaskName)) { Enable-StatsWidget }
 }
 
 function Initialize-DeskKeys {
@@ -15333,6 +15398,777 @@ function Show-GuiMap {
     Request-GuiAttention
 }
 
+# ---------------------------------------------------------------- цветовете в прозореца
+$script:ColorSliders = @(
+    @{ Key = 'Br'; Head = 'Светлина'; Name = 'Яркост'; Hint = 'целият образ'; From = '#2B2B2B'; To = '#FFFFFF' }
+    @{ Key = 'Co'; Name = 'Контраст'; Hint = 'разликата между тъмно и светло'; From = '#8C8C8C'; Mid = '#B9B9B9'; To = '#1A1A1A' }
+    @{ Key = 'Ga'; Name = 'Средни тонове (гама)'; Hint = 'черното и бялото не мърдат'; From = '#4A4A4A'; To = '#D6D6D6' }
+    @{ Key = 'Sh'; Name = 'Тъмни места'; Hint = 'детайлите в сенките'; From = '#101010'; To = '#7A7A7A' }
+    @{ Key = 'Sa'; Head = 'Цвят'; Name = 'Наситеност'; Hint = 'от черно-бяло до много сочно'; From = '#8A8A8A'; Mid = '#B0705A'; To = '#FF3B1F' }
+    @{ Key = 'Te'; Name = 'Топлота'; Hint = 'синьо - жълто'; From = '#7FB2FF'; Mid = '#FFFFFF'; To = '#FFA64D' }
+    @{ Key = 'Ti'; Name = 'Зелено - розово'; Hint = 'ако бялото клони на зелено или розово'; From = '#7ED07E'; Mid = '#FFFFFF'; To = '#F08CC8' }
+    @{ Key = 'R'; Head = 'Всеки цвят поотделно'; Name = 'Червено'; Hint = ''; From = '#3A0F0F'; To = '#FF3B30' }
+    @{ Key = 'G'; Name = 'Зелено'; Hint = ''; From = '#0F2E14'; To = '#34C759' }
+    @{ Key = 'B'; Name = 'Синьо'; Hint = ''; From = '#0F1A3A'; To = '#2F6BFF' }
+)
+
+$script:ColorScene = @'
+<Canvas xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Width="480" Height="300" ClipToBounds="True">
+  <Rectangle Width="480" Height="176"><Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#2F6FBF" Offset="0"/><GradientStop Color="#8FC3EA" Offset="0.62"/><GradientStop Color="#FBE2BC" Offset="1"/></LinearGradientBrush></Rectangle.Fill></Rectangle>
+  <Ellipse Canvas.Left="338" Canvas.Top="34" Width="92" Height="92"><Ellipse.Fill><RadialGradientBrush><GradientStop Color="#FFFFF6D8" Offset="0"/><GradientStop Color="#FFFFE39A" Offset="0.42"/><GradientStop Color="#00FFE39A" Offset="1"/></RadialGradientBrush></Ellipse.Fill></Ellipse>
+  <Path Fill="#F4FAFF" Data="M52,60 C58,44 80,44 88,54 C98,40 126,44 128,60 C142,60 144,74 132,76 L54,76 C40,76 40,62 52,60 Z"/>
+  <Path Fill="#DCEBF7" Data="M208,34 C212,24 228,24 232,30 C240,22 256,26 256,36 C266,36 266,46 258,46 L208,46 C198,46 198,36 208,34 Z"/>
+  <Path Fill="#8CA3C4" Data="M0,150 L58,96 L96,130 L150,74 L212,138 L262,102 L322,150 L380,112 L480,160 L480,190 L0,190 Z"/>
+  <Path Fill="#FFFFFF" Data="M150,74 L134,91 L146,89 L152,97 L160,89 L168,93 Z"/>
+  <Path Fill="#56796F" Data="M0,168 C70,138 130,166 196,152 C262,138 330,172 480,144 L480,200 L0,200 Z"/>
+  <Rectangle Canvas.Top="176" Width="480" Height="84"><Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#86B84C" Offset="0"/><GradientStop Color="#2F6B2B" Offset="1"/></LinearGradientBrush></Rectangle.Fill></Rectangle>
+  <Path Data="M286,176 C330,184 420,180 480,190 L480,214 C420,204 330,206 268,196 Z"><Path.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#A9D6EE" Offset="0"/><GradientStop Color="#2D7FB8" Offset="1"/></LinearGradientBrush></Path.Fill></Path>
+  <Rectangle Canvas.Left="72" Canvas.Top="150" Width="74" Height="56" Fill="#F0E4CB"/>
+  <Path Fill="#B23A2A" Data="M62,152 L109,116 L156,152 Z"/>
+  <Rectangle Canvas.Left="100" Canvas.Top="176" Width="18" Height="30" Fill="#6B4327"/>
+  <Rectangle Canvas.Left="80" Canvas.Top="164" Width="13" Height="13" Fill="#FFD873"/>
+  <Rectangle Canvas.Left="125" Canvas.Top="164" Width="13" Height="13" Fill="#FFD873"/>
+  <Rectangle Canvas.Left="211" Canvas.Top="168" Width="10" Height="44" Fill="#5B3B22"/>
+  <Ellipse Canvas.Left="184" Canvas.Top="112" Width="64" Height="66" Fill="#2C6A2E"/>
+  <Ellipse Canvas.Left="194" Canvas.Top="106" Width="42" Height="44" Fill="#4C9440"/>
+  <Ellipse Canvas.Left="198" Canvas.Top="140" Width="9" Height="9" Fill="#D7261E"/><Ellipse Canvas.Left="222" Canvas.Top="130" Width="9" Height="9" Fill="#D7261E"/><Ellipse Canvas.Left="214" Canvas.Top="156" Width="9" Height="9" Fill="#D7261E"/>
+  <Ellipse Canvas.Left="28" Canvas.Top="228" Width="13" Height="13" Fill="#E8302A"/><Ellipse Canvas.Left="52" Canvas.Top="240" Width="12" Height="12" Fill="#FFC21A"/><Ellipse Canvas.Left="82" Canvas.Top="224" Width="12" Height="12" Fill="#8B4BD6"/><Ellipse Canvas.Left="112" Canvas.Top="238" Width="13" Height="13" Fill="#FF7A1A"/><Ellipse Canvas.Left="150" Canvas.Top="226" Width="12" Height="12" Fill="#F49AC1"/><Ellipse Canvas.Left="182" Canvas.Top="240" Width="12" Height="12" Fill="#E8302A"/><Ellipse Canvas.Left="244" Canvas.Top="232" Width="12" Height="12" Fill="#2D63E0"/><Ellipse Canvas.Left="290" Canvas.Top="240" Width="13" Height="13" Fill="#FFC21A"/><Ellipse Canvas.Left="334" Canvas.Top="226" Width="12" Height="12" Fill="#F4F4F4"/><Ellipse Canvas.Left="376" Canvas.Top="238" Width="12" Height="12" Fill="#C2185B"/><Ellipse Canvas.Left="424" Canvas.Top="228" Width="13" Height="13" Fill="#FF7A1A"/>
+  <Rectangle Canvas.Top="260" Width="480" Height="40" Fill="#777777"/>
+  <Ellipse Canvas.Left="10" Canvas.Top="265" Width="30" Height="30" Fill="#F4D9C6"/><Ellipse Canvas.Left="46" Canvas.Top="265" Width="30" Height="30" Fill="#E4B797"/><Ellipse Canvas.Left="82" Canvas.Top="265" Width="30" Height="30" Fill="#C98F68"/><Ellipse Canvas.Left="118" Canvas.Top="265" Width="30" Height="30" Fill="#A46A45"/><Ellipse Canvas.Left="154" Canvas.Top="265" Width="30" Height="30" Fill="#784A2F"/><Ellipse Canvas.Left="190" Canvas.Top="265" Width="30" Height="30" Fill="#4A2C1E"/>
+  <Rectangle Canvas.Left="236" Canvas.Top="266" Width="24" Height="28" Fill="#000000"/><Rectangle Canvas.Left="260" Canvas.Top="266" Width="24" Height="28" Fill="#1C1C1C"/><Rectangle Canvas.Left="284" Canvas.Top="266" Width="24" Height="28" Fill="#393939"/><Rectangle Canvas.Left="308" Canvas.Top="266" Width="24" Height="28" Fill="#555555"/><Rectangle Canvas.Left="332" Canvas.Top="266" Width="24" Height="28" Fill="#717171"/><Rectangle Canvas.Left="356" Canvas.Top="266" Width="24" Height="28" Fill="#8E8E8E"/><Rectangle Canvas.Left="380" Canvas.Top="266" Width="24" Height="28" Fill="#AAAAAA"/><Rectangle Canvas.Left="404" Canvas.Top="266" Width="24" Height="28" Fill="#C6C6C6"/><Rectangle Canvas.Left="428" Canvas.Top="266" Width="24" Height="28" Fill="#E3E3E3"/><Rectangle Canvas.Left="452" Canvas.Top="266" Width="20" Height="28" Fill="#FFFFFF"/>
+</Canvas>
+'@
+
+function New-GuiColorPicture {
+    # Пробната картина: рисунка, сиви стъпки, цветове или твоя снимка
+    param([string]$Kind, $Photo)
+    if ($Kind -eq 'photo' -and $Photo) {
+        $im = [System.Windows.Controls.Image]::new(); $im.Source = $Photo; $im.Stretch = 'Uniform'
+        return $im
+    }
+    if ($Kind -eq 'scene') { $cv = [System.Windows.Markup.XamlReader]::Parse($script:ColorScene) }
+    else {
+        $cv = [System.Windows.Controls.Canvas]::new(); $cv.Width = 480; $cv.Height = 300; $cv.Background = New-GuiBrush '#777777'
+        $put = {
+            param($X, $Y, $W, $H, $Fill, $Text)
+            $r = [System.Windows.Shapes.Rectangle]::new(); $r.Width = $W; $r.Height = $H; $r.Fill = $Fill
+            [System.Windows.Controls.Canvas]::SetLeft($r, $X); [System.Windows.Controls.Canvas]::SetTop($r, $Y); [void]$cv.Children.Add($r)
+            if ($Text) { $t = New-GuiText $Text 10 '#9A9A9A' 'Normal' 0; [System.Windows.Controls.Canvas]::SetLeft($t, $X + 3); [System.Windows.Controls.Canvas]::SetTop($t, $Y + $H - 15); [void]$cv.Children.Add($t) }
+        }
+        if ($Kind -eq 'grey') {
+            # най-отгоре плавен преход, после стъпки, после почти черно и почти бяло
+            $lg = [System.Windows.Media.LinearGradientBrush]::new([System.Windows.Media.Colors]::Black, [System.Windows.Media.Colors]::White, 0.0); & $put 0 0 480 60 $lg ''
+            for ($i = 0; $i -le 16; $i++) { $v = [int]($i * 255 / 16); & $put ($i * 480 / 17) 60 (480 / 17 + 0.5) 80 (New-GuiBrush ('#{0:X2}{0:X2}{0:X2}' -f $v)) '' }
+            & $put 0 140 480 80 (New-GuiBrush '#000000') ''
+            for ($i = 1; $i -le 10; $i++) { $v = $i * 3; & $put (($i - 1) * 48 + 5) 150 38 60 (New-GuiBrush ('#{0:X2}{0:X2}{0:X2}' -f $v)) ([string]$v) }
+            & $put 0 220 480 80 (New-GuiBrush '#FFFFFF') ''
+            for ($i = 1; $i -le 10; $i++) { $v = 255 - (11 - $i) * 2; & $put (($i - 1) * 48 + 5) 230 38 60 (New-GuiBrush ('#{0:X2}{0:X2}{0:X2}' -f $v)) ([string]$v) }
+        } else {
+            $c = '735244 C29682 627A9D 576C43 8580B1 67BDAA D67E2C 505BA6 C15A63 5E3C6C 9DBC40 E0A32E 383D96 469449 AF363C E7C71F BB5695 0885A1 F3F3F2 C8C8C8 A0A0A0 7A7A79 555555 343434'.Split(' ')
+            for ($i = 0; $i -lt 24; $i++) { & $put (($i % 6) * 80 + 4) ([math]::Floor($i / 6) * 48 + 4) 72 40 (New-GuiBrush ('#' + $c[$i])) '' }
+            $n = 0
+            foreach ($x in '#FF0000', '#00FF00', '#0000FF', '#00FFFF', '#FF00FF', '#FFFF00') {
+                $lg = [System.Windows.Media.LinearGradientBrush]::new([System.Windows.Media.Colors]::Black, [System.Windows.Media.ColorConverter]::ConvertFromString($x), 0.0)
+                & $put 4 (198 + $n * 16.5) 472 14 $lg ''; $n++
+            }
+        }
+    }
+    $vb = [System.Windows.Controls.Viewbox]::new(); $vb.Stretch = 'Uniform'; $vb.Child = $cv
+    return $vb
+}
+
+function Get-GuiColorScreen { return $script:Gui.SelData.Screens[[int]$script:Gui.SelData.Cur] }
+
+function Get-GuiColorWindowScreen {
+    # На кой монитор е прозорецът в момента
+    $g = $script:Gui
+    try {
+        $r = New-Object PCOptimizer.NativeWin+RECT
+        if ([PCOptimizer.NativeWin]::GetWindowRect($g.Hwnd, [ref]$r)) {
+            $x = ($r.Left + $r.Right) / 2; $y = ($r.Top + $r.Bottom) / 2
+            for ($i = 0; $i -lt $g.SelData.Screens.Count; $i++) { $s = $g.SelData.Screens[$i]; if ($x -ge $s.X -and $x -lt $s.X + $s.W -and $y -ge $s.Y -and $y -lt $s.Y + $s.H) { return $i } }
+        }
+    } catch { }
+    return 0
+}
+
+function Set-GuiColorScreen {
+    # Друг монитор: прозорецът отива на него - иначе настройваш един екран, а гледаш друг
+    param([int]$Index)
+    $g = $script:Gui
+    $g.SelData.Cur = $Index; $g.SelData.Before = $false
+    if ((Get-GuiColorWindowScreen) -ne $Index) {
+        $s = Get-GuiColorScreen
+        $max = ($g.Window.WindowState -eq 'Maximized')
+        if ($max) { $g.Window.WindowState = 'Normal' }
+        $r = New-Object PCOptimizer.NativeWin+RECT
+        if ([PCOptimizer.NativeWin]::GetWindowRect($g.Hwnd, [ref]$r)) {
+            $w = [math]::Min($r.Right - $r.Left, $s.W); $h = [math]::Min($r.Bottom - $r.Top, $s.H - 40)
+            [void][PCOptimizer.NativeWin]::MoveWindow($g.Hwnd, [int]($s.X + ($s.W - $w) / 2), [int]($s.Y + [math]::Max(0, ($s.H - 40 - $h) / 2)), [int]$w, [int]$h, $true)
+        }
+        if ($max) { $g.Window.WindowState = 'Maximized' }
+    }
+    Update-GuiColor
+    Send-GuiColor -All
+}
+
+function Show-GuiColor {
+    param($Req)
+    $g = $script:Gui; $d = $Req.Data
+    $g.SelId = $Req.Id; $g.SelMode = 'color'; $g.SelData = $d
+    if (-not $g.Hwnd) { $g.Hwnd = ([System.Windows.Interop.WindowInteropHelper]::new($g.Window)).Handle }
+    $g.SelCards = New-Object System.Collections.ArrayList
+    $g.SelHeaders = New-Object System.Collections.ArrayList
+    $g.BuildQueue = $null
+    Clear-GuiIconQueue
+    foreach ($e in $g.SelIntro, $g.SelOnlyRec, $g.SelHideUsed, $g.SelSearchBox, $g.SelPicked) { $e.Visibility = 'Collapsed' }
+    if (-not $d.Placed) { $d.Placed = $true; $d.Cur = Get-GuiColorWindowScreen }
+    $g.SelTabs.Children.Clear()
+    foreach ($t in @(@('auto', 'Автоматично'), @('hand', 'Ръчно на живо'), @('eye', 'С твоите очи (най-точно)'))) {
+        $b = [System.Windows.Controls.Button]::new()
+        $b.Content = $t[1]; $b.Tag = $t[0]; $b.Style = $g.Window.FindResource('Chip')
+        $b.Add_Click({ Set-GuiColorTab ([string]$this.Tag) })
+        [void]$g.SelTabs.Children.Add($b)
+    }
+    $g.SelBarButtons.Children.Clear()
+    $g.ColorBar = @{}
+    foreach ($x in @(@('off', 'Върни стандартното', 'Ghost'), @('done', 'Готово', 'Ghost'), @('save', 'Запази', 'Primary'))) {
+        $b = [System.Windows.Controls.Button]::new()
+        $b.Content = $x[1]; $b.Tag = $x[0]; $b.Style = $g.Window.FindResource($x[2]); $b.Margin = [System.Windows.Thickness]::new(8, 2, 0, 2)
+        $b.Add_Click({ Invoke-GuiColorBar ([string]$this.Tag) })
+        [void]$g.SelBarButtons.Children.Add($b)
+        $g.ColorBar[$x[0]] = $b
+    }
+    if (-not $g.ColorHooked) {
+        $g.ColorHooked = $true
+        $g.SelScroll.Add_ScrollChanged({ if ($script:Gui.SelMode -eq 'color') { try { Update-GuiColorSticky } catch { } } })
+        $g.SelList.Add_SizeChanged({ if ($_.WidthChanged -and $script:Gui.SelMode -eq 'color' -and $script:Gui.SelId) { try { Set-GuiColorLayout } catch { } } })
+    }
+    Set-GuiColorTab ([string]$d.Tab)
+    Set-GuiView 'select'
+    Send-GuiColor -All
+    if (-not $g.ColorTimer) {
+        $g.ColorTimer = [System.Windows.Threading.DispatcherTimer]::new([System.Windows.Threading.DispatcherPriority]::Background)
+        $g.ColorTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+        $g.ColorTimer.Add_Tick({ try { Update-GuiColorTick } catch { $script:Gui.ColorTimer.Stop(); Register-GuiError $_ 'цветове' } })
+    }
+    $g.ColorSeen = ''
+    $g.ColorTimer.Start()
+    Request-GuiAttention
+}
+
+function Update-GuiColorTick {
+    # Това, което става известно по-късно: приема ли екранът промяната и дава ли да се сменя подсветката
+    $g = $script:Gui; $d = $g.SelData
+    if (-not $g.SelId -or $g.SelMode -ne 'color') { $g.ColorTimer.Stop(); return }
+    $s = Get-GuiColorScreen
+    $sig = ('{0}|{1}|{2}' -f [PCOptColor.Live]::Error, [PCOptColor.Live]::MatrixOk, [bool]$d.Bl.Ready)
+    if ($sig -eq $g.ColorSeen) { return }
+    $g.ColorSeen = $sig
+    $t = ''
+    if ([PCOptColor.Live]::Error -eq $s.Dev) { $t = 'Видеокартата не прие промяната на този екран. Провери дали е сложен истинският ѝ драйвер (раздел „Драйвери“) и дали HDR е изключен.' }
+    elseif (-not [PCOptColor.Live]::MatrixOk) { $t = 'Наситеността не може да се смени на този компютър - останалите плъзгачи работят.' }
+    if ($g.ColorProblem) { $g.ColorProblem.Text = $t; $g.ColorProblem.Visibility = $(if ($t) { 'Visible' } else { 'Collapsed' }) }
+    if ($t) { Write-Log ('Цветове: ' + $t) 'WARN' }
+    if ($g.ColorLight -and $d.Bl.Ready -and $d.Bl.Cur.ContainsKey($s.Dev)) {
+        $g.ColorQuiet = $true
+        $v = [int]$d.Bl.Cur[$s.Dev]; if ($d.Bl.Want.ContainsKey($s.Dev)) { $v = [int]$d.Bl.Want[$s.Dev] }
+        $g.ColorRows['Hw'].Slider.Value = $v; $g.ColorRows['Hw'].Value.Text = ('{0} %' -f $v)
+        $g.ColorQuiet = $false
+        $g.ColorLight.Visibility = 'Visible'
+    }
+}
+
+function Set-GuiColorTab {
+    param([string]$Tab)
+    $g = $script:Gui
+    $was = [string]$g.SelData.Tab
+    $g.SelData.Tab = $Tab
+    if ($Tab -eq 'eye' -and $was -ne 'eye') { $g.SelData.EyeStep = 0 }
+    foreach ($b in $g.SelTabs.Children) { if ([string]$b.Tag -eq $Tab) { $b.Style = $g.Window.FindResource('ChipOn') } else { $b.Style = $g.Window.FindResource('Chip') } }
+    Update-GuiColor
+    $g.SelScroll.ScrollToTop()
+    if ($was -eq 'eye' -or $Tab -eq 'eye') { Send-GuiColor }
+}
+
+function New-GuiColorCard {
+    $p = $script:Gui.Palette
+    $b = [System.Windows.Controls.Border]::new()
+    $b.Background = New-GuiBrush $p.CARD; $b.BorderBrush = New-GuiBrush $p.LINE; $b.BorderThickness = [System.Windows.Thickness]::new(1)
+    $b.CornerRadius = [System.Windows.CornerRadius]::new(16); $b.Padding = [System.Windows.Thickness]::new(18, 14, 18, 16); $b.Margin = [System.Windows.Thickness]::new(0, 0, 0, 12)
+    $sp = [System.Windows.Controls.StackPanel]::new(); $b.Child = $sp
+    return $b
+}
+
+function Update-GuiColor {
+    $g = $script:Gui; $p = $g.Palette; $d = $g.SelData; $s = Get-GuiColorScreen
+    $g.SelList.Children.Clear()
+    $g.ColorRows = @{}; $g.ColorPicks = @(); $g.ColorLight = $null; $g.ColorProblem = $null; $g.ColorGrid = $null; $g.ColorSeen = ''
+    Update-GuiColorMetrics
+    if (@($d.Notes).Count -gt 0) {
+        $c = New-GuiColorCard; $c.Background = New-GuiBrush $p.WARNSOFT; $c.BorderBrush = New-GuiBrush $p.WARN; $c.Padding = [System.Windows.Thickness]::new(16, 10, 16, 12)
+        foreach ($n in $d.Notes) { [void]$c.Child.Children.Add((New-GuiText ([string]$n) 13.5 $p.TEXT 'Normal' 2)) }
+        [void]$g.SelList.Children.Add($c)
+    }
+    if ($d.Screens.Count -gt 1) {
+        $wp = [System.Windows.Controls.WrapPanel]::new(); $wp.Margin = [System.Windows.Thickness]::new(0, 0, 0, 8)
+        $t = New-GuiText 'Кой екран настройваш:' 13.5 $p.MUTED 'Normal' 0; $t.VerticalAlignment = 'Center'; $t.Margin = [System.Windows.Thickness]::new(2, 0, 10, 6); [void]$wp.Children.Add($t)
+        for ($i = 0; $i -lt $d.Screens.Count; $i++) {
+            $b = [System.Windows.Controls.Button]::new(); $b.Content = [string]$d.Screens[$i].Name; $b.Tag = $i
+            $b.Style = $g.Window.FindResource($(if ($i -eq $d.Cur) { 'ChipOn' } else { 'Chip' }))
+            $b.Add_Click({ Set-GuiColorScreen ([int]$this.Tag) })
+            [void]$wp.Children.Add($b)
+        }
+        [void]$g.SelList.Children.Add($wp)
+    }
+    if ($d.Tab -eq 'eye') { Add-GuiColorEye; Update-GuiColorBar; return }
+    $grid = [System.Windows.Controls.Grid]::new()
+    foreach ($i in 0, 1) { [void]$grid.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new()); $rd = [System.Windows.Controls.RowDefinition]::new(); $rd.Height = [System.Windows.GridLength]::Auto; [void]$grid.RowDefinitions.Add($rd) }
+    # вляво: картината, по която се настройва
+    $left = New-GuiColorCard; $left.Padding = [System.Windows.Thickness]::new(12); $left.VerticalAlignment = 'Top'
+    $left.RenderTransform = [System.Windows.Media.TranslateTransform]::new()
+    $hold = [System.Windows.Controls.Border]::new(); $hold.ClipToBounds = $true
+    $left.Child.Children.Add($hold) | Out-Null
+    $g.ColorPicHold = $hold
+    $wp = [System.Windows.Controls.WrapPanel]::new(); $wp.Margin = [System.Windows.Thickness]::new(0, 10, 0, 0); $g.ColorPicChips = $wp
+    foreach ($x in @(@('scene', 'Картина'), @('grey', 'Сиво'), @('colors', 'Цветове'), @('photo', 'Моя снимка...'))) {
+        $b = [System.Windows.Controls.Button]::new(); $b.Content = $x[1]; $b.Tag = $x[0]; $b.Style = $g.Window.FindResource('Chip')
+        $b.Add_Click({ Set-GuiColorPicture ([string]$this.Tag) -Pick })
+        [void]$wp.Children.Add($b)
+    }
+    [void]$left.Child.Children.Add($wp)
+    $b = [System.Windows.Controls.Button]::new(); $b.Style = $g.Window.FindResource('Secondary'); $b.Margin = [System.Windows.Thickness]::new(0, 4, 0, 0); $b.HorizontalAlignment = 'Stretch'
+    $b.Add_Click({ $script:Gui.SelData.Before = -not $script:Gui.SelData.Before; Send-GuiColor; Update-GuiColorBar })
+    $g.ColorBeforeButton = $b
+    [void]$left.Child.Children.Add($b)
+    $g.ColorProblem = New-GuiText '' 13 $p.ERR 'Normal' 8; $g.ColorProblem.Visibility = 'Collapsed'
+    [void]$left.Child.Children.Add($g.ColorProblem)
+    $g.ColorPicHint = New-GuiText '' 12.5 $p.MUTED 'Normal' 8
+    [void]$left.Child.Children.Add($g.ColorPicHint)
+    $right = [System.Windows.Controls.StackPanel]::new()
+    [void]$grid.Children.Add($left); [void]$grid.Children.Add($right)
+    $g.ColorGrid = $grid; $g.ColorLeft = $left; $g.ColorRight = $right
+    [void]$g.SelList.Children.Add($grid)
+    if ($d.Tab -eq 'hand') { Add-GuiColorSliders $right } else { Add-GuiColorPresets $right }
+    Set-GuiColorPicture ([string]$d.Pic)
+    Set-GuiColorLayout
+    Update-GuiColorBar
+}
+
+function Update-GuiColorMetrics {
+    $g = $script:Gui; $p = $g.Palette; $s = Get-GuiColorScreen; $e = $s.Edid
+    $kind = 'външен монитор'; if ($s.Inner) { $kind = 'вграден екран' }
+    if ($e.Name -and $e.Name -ne $s.Name) { $kind += ' ' + $e.Name }
+    $m = @(, @($s.Name, $kind, ''))
+    if ($e.Ok) {
+        $q = 'обикновен екран'; if ($e.Cover -lt 0.72) { $q = 'бедни цветове - типично за евтин екран' } elseif ($e.Cover -lt 0.9) { $q = 'малко под обикновеното' } elseif ($e.Area -gt 0.13) { $q = 'повече цветове от обикновен' }
+        $m += , @(('{0:N0} %' -f (100 * $e.Cover)), 'от обичайните цветове (sRGB)', $q)
+        $m += , @(('{0:N0} K' -f ([math]::Round($e.WhiteK / 50) * 50)), 'Бялото на екрана', $(if ($e.WhiteK -gt 7000) { 'синее - обичайното е 6500 K' } elseif ($e.WhiteK -lt 6000) { 'жълтее - обичайното е 6500 K' } else { 'обичайното е 6500 K' }))
+        if ($e.Gamma -gt 0) { $m += , @(('{0:N1}' -f $e.Gamma), 'Гама', ('обичайната е {0:N1}' -f 2.2)) }
+    } else { $m += , @('няма', 'Данни за цветовете', 'този екран не ги дава - ползвай „С твоите очи“') }
+    $g.SelMetrics.Children.Clear()
+    foreach ($x in $m) {
+        $sp = [System.Windows.Controls.StackPanel]::new(); $sp.Margin = [System.Windows.Thickness]::new(0, 0, 18, 0)
+        $v = New-GuiText ([string]$x[0]) 22 $p.TEXT 'Normal' 0; if (([string]$x[0]).Length -gt 10) { $v.FontSize = 17 }
+        $v.FontFamily = $g.Window.FindResource('Num')
+        [void]$sp.Children.Add($v); [void]$sp.Children.Add((New-GuiText ([string]$x[1]) 13 $p.TEXT 'Normal' 1))
+        if ($x[2]) { [void]$sp.Children.Add((New-GuiText ([string]$x[2]) 12 $p.MUTED 'Normal' 0)) }
+        [void]$g.SelMetrics.Children.Add($sp)
+    }
+    $g.SelMetricCount = $m.Count
+    $mc = $m.Count
+    if ($g.SelectView.ActualWidth -gt 0) { $mc = [int][math]::Max(1, [math]::Min($mc, [math]::Floor($g.SelectView.ActualWidth / 165))) }
+    $g.SelMetrics.Rows = 0; $g.SelMetrics.Columns = $mc; $g.SelStrip.Visibility = 'Visible'
+    if ($g.SelTight -or $g.SelData.Tab -eq 'eye') { $g.SelStrip.Visibility = 'Collapsed' }
+}
+
+function Set-GuiColorLayout {
+    # Широк прозорец - картината вляво и винаги пред очите; тесен - отгоре
+    $g = $script:Gui
+    if (-not $g.ColorGrid) { return }
+    $w = $g.SelList.ActualWidth
+    if ($w -lt 60) { $w = [math]::Max(300.0, $g.SelectView.ActualWidth - 50) }
+    $wide = ($w -ge 720)
+    $g.ColorWide = $wide
+    $c = $g.ColorGrid.ColumnDefinitions
+    if ($wide) {
+        $c[0].Width = [System.Windows.GridLength]::new(43, [System.Windows.GridUnitType]::Star); $c[1].Width = [System.Windows.GridLength]::new(57, [System.Windows.GridUnitType]::Star)
+        [System.Windows.Controls.Grid]::SetColumnSpan($g.ColorLeft, 1); [System.Windows.Controls.Grid]::SetColumnSpan($g.ColorRight, 1)
+        [System.Windows.Controls.Grid]::SetColumn($g.ColorRight, 1); [System.Windows.Controls.Grid]::SetRow($g.ColorRight, 0); [System.Windows.Controls.Grid]::SetRow($g.ColorLeft, 0)
+        $g.ColorLeft.Margin = [System.Windows.Thickness]::new(0, 0, 14, 12)
+        $g.ColorPicHold.Height = [math]::Min(360.0, [math]::Floor(($w * 0.43 - 40) * 300 / 480))
+    } else {
+        $c[0].Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star); $c[1].Width = [System.Windows.GridLength]::new(0)
+        # на най-малкия прозорец плъзгачите са първи - и без това се сменя целият екран
+        $first = [int][bool]$g.SelTight
+        [System.Windows.Controls.Grid]::SetRow($g.ColorLeft, $first)
+        [System.Windows.Controls.Grid]::SetColumn($g.ColorRight, 0); [System.Windows.Controls.Grid]::SetRow($g.ColorRight, 1 - $first)
+        $g.ColorLeft.Margin = [System.Windows.Thickness]::new(0, 0, 0, 12)
+        $g.ColorPicHold.Height = 170
+    }
+    Update-GuiColorSticky
+}
+
+function Update-GuiColorSticky {
+    # Картината върви с теб, докато слизаш по плъзгачите
+    $g = $script:Gui
+    if (-not $g.ColorGrid) { return }
+    $y = 0.0
+    if ($g.ColorWide) {
+        $room = $g.ColorRight.ActualHeight - $g.ColorLeft.ActualHeight - 12
+        if ($room -gt 0) {
+            $top = $g.ColorGrid.TranslatePoint([System.Windows.Point]::new(0, 0), $g.SelScroll).Y
+            $y = [math]::Max(0.0, [math]::Min([double]$room, 6 - $top))
+        }
+    }
+    $g.ColorLeft.RenderTransform.Y = $y
+}
+
+function Set-GuiColorPicture {
+    param([string]$Kind, [switch]$Pick)
+    $g = $script:Gui; $d = $g.SelData
+    if ($Kind -eq 'photo' -and ($Pick -or -not $d.Photo)) {
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Title = 'Избери снимка, чиито цветове познаваш'; $dlg.Filter = 'Снимки|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff'
+        if (-not $dlg.ShowDialog($g.Window)) { return }
+        try {
+            $bi = [System.Windows.Media.Imaging.BitmapImage]::new()
+            $bi.BeginInit(); $bi.UriSource = [Uri]::new($dlg.FileName); $bi.DecodePixelWidth = 900; $bi.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad; $bi.EndInit(); $bi.Freeze()
+            $d.Photo = $bi
+        } catch { [void](Show-GuiMessage -Text 'Снимката не можа да се отвори. Пробвай с друга (JPG или PNG).' -Icon 'Warning'); return }
+    }
+    $d.Pic = $Kind
+    $g.ColorPicHold.Child = New-GuiColorPicture $Kind $d.Photo
+    foreach ($b in $g.ColorPicChips.Children) { $b.Style = $g.Window.FindResource($(if ([string]$b.Tag -eq $Kind) { 'ChipOn' } else { 'Chip' })) }
+    $g.ColorPicHint.Text = switch ($Kind) {
+        'grey' { 'Всички стъпки трябва да се различават, а сивото да няма оттенък. Ако най-левите тъмни квадратчета не се виждат - вдигни „Тъмни места“.' }
+        'colors' { 'Ако съседните наситени цветове се слеят в едно, намали „Наситеност“.' }
+        'photo' { 'Гледай лицата, небето и тревата - по тях най-лесно личи дали цветът е истински.' }
+        default { 'Сменя се целият екран, не само картинката - погледни и снимка или сайт, който познаваш.' }
+    }
+}
+
+function New-GuiColorPick {
+    # Плочка за избор: икона, име и едно изречение
+    param([int]$Icon, [string]$Name, [string]$Desc, [string]$Tag, [string]$Note = '', [switch]$Drop)
+    $g = $script:Gui; $p = $g.Palette
+    $b = [System.Windows.Controls.Button]::new(); $b.Tag = $Tag; $b.Style = $g.Window.FindResource('Pick'); $b.Margin = [System.Windows.Thickness]::new(0, 0, 8, 8)
+    $dp = [System.Windows.Controls.DockPanel]::new()
+    $t = New-GuiIconTile $Icon 34; $t.Margin = [System.Windows.Thickness]::new(0, 1, 11, 0); [System.Windows.Controls.DockPanel]::SetDock($t, 'Left'); [void]$dp.Children.Add($t)
+    if ($Drop) {
+        $x = New-GuiMiniButton 'Изтрий' $Tag { $_.Handled = $true; Remove-GuiColorMine ([string]$this.Tag) }
+        $x.VerticalAlignment = 'Center'; [System.Windows.Controls.DockPanel]::SetDock($x, 'Right'); [void]$dp.Children.Add($x)
+    }
+    $sp = [System.Windows.Controls.StackPanel]::new(); $sp.VerticalAlignment = 'Center'
+    [void]$sp.Children.Add((New-GuiText $Name 14 $p.TEXT 'SemiBold' 0))
+    if ($Desc) { [void]$sp.Children.Add((New-GuiText $Desc 12.5 $p.MUTED 'Normal' 1)) }
+    if ($Note) { [void]$sp.Children.Add((New-GuiText $Note 12.5 $p.ACCENT 'Normal' 2)) }
+    [void]$dp.Children.Add($sp)
+    $b.Content = $dp
+    [System.Windows.Automation.AutomationProperties]::SetName($b, $Name)
+    $b.Add_Click({ Select-GuiColorPick ([string]$this.Tag) })
+    $g.ColorPicks += $b
+    return $b
+}
+
+function Get-GuiColorAutoNote {
+    # Какво точно ще поправи „По данните на екрана“ - с думи
+    param($Scr)
+    $f = [PCOptColor.Maths]::Auto($Scr.Edid)
+    if (-not $Scr.Edid.Ok) { return 'Този екран не дава данни.' }
+    if (-not $f.Any) { return 'По неговите данни екранът е точен. Ако не ти изглежда така - „С твоите очи“.' }
+    $w = @()
+    if ($f.M) { if ($Scr.Edid.Cover -lt 0.95) { $w += 'връща изгубената наситеност' } else { $w += 'укротява прекалено ярките цветове' } }
+    if (($f.W[0] + $f.W[1] + $f.W[2]) -lt 2.99) { $w += 'изравнява бялото' }
+    if ([math]::Abs($f.G[0] - 2.2) -gt 0.03) { $w += 'оправя гамата' }
+    return ('Тук: ' + ($w -join ', ') + '.')
+}
+
+function Add-GuiColorPresets {
+    param($Panel)
+    $g = $script:Gui; $p = $g.Palette; $d = $g.SelData; $s = Get-GuiColorScreen
+    [void]$Panel.Children.Add((New-GuiText '1. Поправи самия екран' 16 $p.TEXT 'SemiBold' 0))
+    $t = New-GuiText 'Маха това, което екранът показва грешно. Остава под всеки вариант отдолу.' 13 $p.MUTED 'Normal' 1; $t.Margin = [System.Windows.Thickness]::new(0, 1, 0, 8); [void]$Panel.Children.Add($t)
+    [void]$Panel.Children.Add((New-GuiColorPick 0xE945 'По данните на екрана' 'Мониторът сам казва какви цветове показва - сметката се прави от тях.' 'fix:auto' (Get-GuiColorAutoNote $s)))
+    $n = 'Около 2 минути, три лесни стъпки.'; if ($s.Eye) { $n = ('Измерено: гама червено {0:N2}, зелено {1:N2}, синьо {2:N2}.' -f $s.Eye.G[0], $s.Eye.G[1], $s.Eye.G[2]) }
+    [void]$Panel.Children.Add((New-GuiColorPick 0xE890 'С твоите очи' 'Най-точното без специален уред: нагласяш по линии и сиви квадрати.' 'fix:eye' $n))
+    [void]$Panel.Children.Add((New-GuiColorPick 0xE711 'Без поправка' '' 'fix:none'))
+    [void]$Panel.Children.Add((New-GuiText '2. Избери как да изглежда' 16 $p.TEXT 'SemiBold' 10))
+    $t = New-GuiText 'Сменя се веднага. После може да го донагласиш от „Ръчно на живо“.' 13 $p.MUTED 'Normal' 1; $t.Margin = [System.Windows.Thickness]::new(0, 1, 0, 8); [void]$Panel.Children.Add($t)
+    $u = [System.Windows.Controls.Primitives.UniformGrid]::new(); $u.Columns = 2
+    foreach ($x in $script:ColorPresets) { [void]$u.Children.Add((New-GuiColorPick $x.Icon $x.Name $x.Desc ('look:' + $x.Key))) }
+    foreach ($x in $d.Mine) { [void]$u.Children.Add((New-GuiColorPick 0xE77B $x.Name 'твой вариант' ('look:' + $x.Key) '' -Drop)) }
+    [void]$Panel.Children.Add($u)
+    Update-GuiColorPicks
+}
+
+function Update-GuiColorPicks {
+    $g = $script:Gui; $s = Get-GuiColorScreen
+    foreach ($b in $g.ColorPicks) { $b.Style = $g.Window.FindResource($(if ([string]$b.Tag -eq ('fix:' + $s.Fix) -or [string]$b.Tag -eq ('look:' + $s.View)) { 'PickOn' } else { 'Pick' })) }
+}
+
+function Select-GuiColorPick {
+    param([string]$Tag)
+    $g = $script:Gui; $d = $g.SelData; $s = Get-GuiColorScreen
+    $k = $Tag.Substring($Tag.IndexOf(':') + 1)
+    $d.Before = $false; $d.Main = $s.Id
+    if ($Tag.StartsWith('fix:')) {
+        if ($k -eq 'eye' -and -not $s.Eye) { Set-GuiColorTab 'eye'; return }
+        $s.Fix = $k
+    } else {
+        $x = @(@($script:ColorPresets) + @($d.Mine) | Where-Object { $_.Key -eq $k })[0]
+        if (-not $x) { return }
+        $s.View = $k; $s.Values = New-ColorValues $x.Look
+    }
+    Update-GuiColorPicks
+    Send-GuiColor
+    Update-GuiColorBar
+}
+
+function Remove-GuiColorMine {
+    param([string]$Tag)
+    $d = $script:Gui.SelData; $k = $Tag.Substring(5)
+    $d.Mine = @($d.Mine | Where-Object { $_.Key -ne $k })
+    $c = Get-ColorConfig; $c.Mine = @($d.Mine); Save-ColorConfig $c
+    Update-GuiColor
+}
+
+function Add-GuiColorMine {
+    # Текущите плъзгачи като твой вариант с име
+    $g = $script:Gui; $d = $g.SelData; $s = Get-GuiColorScreen
+    $n = ([string]$g.ColorName.Text).Trim()
+    if (-not $n) { $n = ('Мой вариант {0}' -f ($d.Mine.Count + 1)) }
+    if ($n.Length -gt 28) { $n = $n.Substring(0, 28) }
+    $k = 'm' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $d.Mine = @(@($d.Mine | Where-Object { $_.Name -ne $n }) + @{ Key = $k; Name = $n; Look = (New-ColorValues $s.Values) })
+    $s.View = $k
+    $c = Get-ColorConfig; $c.Mine = @($d.Mine); Save-ColorConfig $c
+    $g.ColorName.Text = ''
+    $g.ColorNameNote.Text = ('„{0}“ е при готовите варианти в „Автоматично“.' -f $n)
+    Update-GuiColorBar
+}
+
+function Format-GuiColorValue {
+    param([string]$Key, [double]$V)
+    if ($Key -eq 'Te') { return ('{0:N0} K' -f ([math]::Round([PCOptColor.Maths]::Kelvin($V) / 50) * 50)) }
+    if ($V -gt 0) { return ('+{0:N0}' -f $V) }
+    return ('{0:N0}' -f $V)
+}
+
+function New-GuiColorSlider {
+    param($Def, [double]$Value, [double]$Min = -100)
+    $g = $script:Gui; $p = $g.Palette
+    $sp = [System.Windows.Controls.StackPanel]::new(); $sp.Margin = [System.Windows.Thickness]::new(0, 9, 0, 0)
+    $dp = [System.Windows.Controls.DockPanel]::new()
+    $v = New-GuiText '' 14 $p.TEXT 'SemiBold' 0; $v.FontFamily = $g.Window.FindResource('Num'); $v.MinWidth = 58; $v.TextAlignment = 'Right'; $v.TextWrapping = 'NoWrap'
+    [System.Windows.Controls.DockPanel]::SetDock($v, 'Right'); [void]$dp.Children.Add($v)
+    $r = [System.Windows.Controls.Button]::new(); $r.Style = $g.Window.FindResource('Mini'); $r.Content = 'нулирай'; $r.Tag = $Def.Key; $r.FontSize = 11.5; $r.Padding = [System.Windows.Thickness]::new(8, 1, 8, 2)
+    $r.Visibility = 'Hidden'; $r.Add_Click({ $script:Gui.ColorRows[[string]$this.Tag].Slider.Value = 0 })
+    [System.Windows.Controls.DockPanel]::SetDock($r, 'Right'); [void]$dp.Children.Add($r)
+    $t = New-GuiText ([string]$Def.Name) 14 $p.TEXT 'SemiBold' 0; $t.TextWrapping = 'NoWrap'; $t.VerticalAlignment = 'Center'; [System.Windows.Controls.DockPanel]::SetDock($t, 'Left'); [void]$dp.Children.Add($t)
+    $h = New-GuiText ([string]$Def.Hint) 12.5 $p.MUTED 'Normal' 0; $h.TextWrapping = 'NoWrap'; $h.TextTrimming = 'CharacterEllipsis'; $h.VerticalAlignment = 'Center'; $h.Margin = [System.Windows.Thickness]::new(9, 1, 8, 0); if ($Def.Hint) { $h.ToolTip = [string]$Def.Hint }
+    [void]$dp.Children.Add($h)
+    [void]$sp.Children.Add($dp)
+    $sl = [System.Windows.Controls.Slider]::new(); $sl.Style = $g.Window.FindResource('Slide'); $sl.Minimum = $Min; $sl.Tag = $Def.Key
+    $lg = [System.Windows.Media.LinearGradientBrush]::new(); $lg.StartPoint = [System.Windows.Point]::new(0, 0); $lg.EndPoint = [System.Windows.Point]::new(1, 0)
+    $st = @(, @($Def.From, 0.0)); if ($Def.Mid) { $st += , @($Def.Mid, 0.5) }; $st += , @($Def.To, 1.0)
+    foreach ($x in $st) { [void]$lg.GradientStops.Add([System.Windows.Media.GradientStop]::new([System.Windows.Media.ColorConverter]::ConvertFromString([string]$x[0]), [double]$x[1])) }
+    $sl.Background = $lg
+    [System.Windows.Automation.AutomationProperties]::SetName($sl, [string]$Def.Name)
+    $g.ColorQuiet = $true; $sl.Value = $Value; $g.ColorQuiet = $false
+    $sl.Add_ValueChanged({ if (-not $script:Gui.ColorQuiet) { Set-GuiColorValue ([string]$this.Tag) ([double]$this.Value) } })
+    [void]$sp.Children.Add($sl)
+    $g.ColorRows[[string]$Def.Key] = @{ Slider = $sl; Value = $v; Reset = $r }
+    if ($Def.Key -ne 'Hw') { Update-GuiColorRow ([string]$Def.Key) $Value }
+    return $sp
+}
+
+function Update-GuiColorRow {
+    param([string]$Key, [double]$V)
+    $r = $script:Gui.ColorRows[$Key]
+    if (-not $r) { return }
+    $r.Value.Text = Format-GuiColorValue $Key $V
+    $r.Reset.Visibility = $(if ([math]::Round($V) -ne 0) { 'Visible' } else { 'Hidden' })
+}
+
+function Set-GuiColorValue {
+    # Плъзгачът мръдна: вижда се веднага на целия екран
+    param([string]$Key, [double]$V)
+    $g = $script:Gui; $d = $g.SelData; $s = Get-GuiColorScreen
+    if ($Key -eq 'Hw') {
+        $n = [int][math]::Round($V)
+        $g.ColorRows['Hw'].Value.Text = ('{0} %' -f $n)
+        $d.Bl.Want[$s.Dev] = $n; [void]$d.Bl.Go.Set()
+        Update-GuiColorBar
+        return
+    }
+    $s.Values[$Key] = [math]::Round($V)
+    $s.View = ''; $d.Before = $false
+    if ($Key -eq 'Sa') { $d.Main = $s.Id }
+    Update-GuiColorRow $Key $V
+    Send-GuiColor
+    Update-GuiColorBar
+}
+
+function Add-GuiColorSliders {
+    param($Panel)
+    $g = $script:Gui; $p = $g.Palette; $d = $g.SelData; $s = Get-GuiColorScreen
+    $card = $null
+    foreach ($x in $script:ColorSliders) {
+        if ($x.Head) {
+            $card = New-GuiColorCard; [void]$Panel.Children.Add($card)
+            [void]$card.Child.Children.Add((New-GuiText $x.Head 15.5 $p.TEXT 'SemiBold' 0))
+            if ($x.Key -eq 'Br') {
+                # истинската подсветка - показва се само ако екранът дава да се сменя
+                $g.ColorLight = New-GuiColorSlider @{ Key = 'Hw'; Name = 'Подсветка на екрана'; Hint = 'нагласи първо нея'; From = '#2B2B2B'; To = '#FFFFFF' } 50 0
+                $g.ColorLight.Visibility = 'Collapsed'
+                [void]$card.Child.Children.Add($g.ColorLight)
+            }
+        }
+        [void]$card.Child.Children.Add((New-GuiColorSlider $x ([double]$s.Values[$x.Key])))
+        if ($x.Key -eq 'Sa') {
+            $n = 'В някои игри на цял екран Windows не прилага наситеността; всичко останало важи и там.'
+            if ($d.Screens.Count -gt 1) { $n = 'Windows дава една наситеност за всички екрани наведнъж - важи тази, която си мърдал последна.' }
+            [void]$card.Child.Children.Add((New-GuiText $n 12 $p.MUTED 'Normal' 0))
+        }
+    }
+    $card = New-GuiColorCard; [void]$Panel.Children.Add($card)
+    [void]$card.Child.Children.Add((New-GuiText 'Хареса ли ти? Запази го като свой вариант' 14 $p.TEXT 'SemiBold' 0))
+    $dp = [System.Windows.Controls.DockPanel]::new(); $dp.Margin = [System.Windows.Thickness]::new(0, 8, 0, 0)
+    $b = New-GuiMiniButton 'Добави варианта' '' { Add-GuiColorMine }; $b.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0); [System.Windows.Controls.DockPanel]::SetDock($b, 'Right'); [void]$dp.Children.Add($b)
+    $g.ColorName = [System.Windows.Controls.TextBox]::new(); $g.ColorName.Style = $g.Window.FindResource('Input'); $g.ColorName.Padding = [System.Windows.Thickness]::new(12, 7, 8, 7); $g.ColorName.FontSize = 13.5; $g.ColorName.MaxLength = 28; $g.ColorName.ToolTip = 'Име, например „Ден“ или „Снимки“'
+    [System.Windows.Automation.AutomationProperties]::SetName($g.ColorName, 'Име на варианта')
+    [void]$dp.Children.Add($g.ColorName)
+    [void]$card.Child.Children.Add($dp)
+    $g.ColorNameNote = New-GuiText 'Напиши име, например „Ден“ или „Снимки“, и го сменяй с едно щракване.' 12.5 $p.MUTED 'Normal' 6
+    [void]$card.Child.Children.Add($g.ColorNameNote)
+}
+
+function Test-GuiColorDirty {
+    $d = $script:Gui.SelData
+    if ((Get-ColorSign $d) -ne $d.Saved) { return $true }
+    if ($d.Bl) { foreach ($k in @($d.Bl.Want.Keys)) { if ($d.Bl.Start.ContainsKey($k) -and [int]$d.Bl.Want[$k] -ne [int]$d.Bl.Start[$k]) { return $true } } }
+    return $false
+}
+
+function Update-GuiColorBar {
+    $g = $script:Gui; $d = $g.SelData; $p = $g.Palette
+    $dirty = Test-GuiColorDirty
+    $plain = (@($d.Screens | Where-Object { -not (Test-ColorPlain $_) }).Count -eq 0)
+    if ($dirty) { $d.Msg = ''; $d.Warn = '' }
+    $n = 'Без „Запази“ всичко се връща, щом затвориш задачата.'
+    if ($d.Tab -eq 'eye' -and $d.EyeStep -ge 1 -and $d.EyeStep -le 3) { $t = 'Сега виждаш самия екран, без готовия вариант.'; $n = 'Като свършиш, избраният вариант се връща отгоре.' }
+    elseif ($d.Warn) { $t = $d.Warn; $n = '' }
+    elseif ($d.Before) { $t = 'Сега гледаш как беше ПРЕДИ.'; $n = 'Натисни „Покажи новото“, за да сравниш.' }
+    elseif ($dirty) { $t = 'Това е проба на живо - още не е запазено.' }
+    elseif ($d.Msg) { $t = $d.Msg; $n = $(if ($d.Enabled) { 'Пази ги малка програма отзад (обикновено 60-90 MB памет) - и след сън, игра или друг монитор.' } else { 'Твоите варианти и измереното с очи са запазени, ако решиш пак.' }) }
+    elseif ($d.Enabled) { $t = 'Това са запазените цветове.'; $n = 'Сменяй спокойно - записаните остават, докато не натиснеш „Запази“.' }
+    else { $t = 'Натисни вариант или мърдай плъзгач - сменя се веднага.'; $n = 'Нищо в драйвера или в самия монитор не се презаписва.' }
+    $g.SelCount.Text = $t; $g.SelNote.Text = $n
+    $g.ColorBar.done.Content = $(if ($dirty) { 'Откажи' } else { 'Готово' })
+    # „Запази“ свети само когато има какво да се пази
+    $g.ColorBar.save.IsEnabled = (($dirty -or $d.Warn) -and -not ($d.Tab -eq 'eye' -and $d.EyeStep -ge 1 -and $d.EyeStep -le 3))
+    $g.ColorBar.off.IsEnabled = ($d.Enabled -or -not $plain)
+    $g.ColorBar.off.Opacity = $(if ($g.ColorBar.off.IsEnabled) { 1.0 } else { 0.45 })
+    if ($g.ColorBeforeButton) {
+        $g.ColorBeforeButton.Content = $(if ($d.Before) { 'Покажи новото' } else { 'Виж как беше преди' })
+        $g.ColorBeforeButton.IsEnabled = -not (Test-ColorPlain (Get-GuiColorScreen))
+        $g.ColorBeforeButton.Opacity = $(if ($g.ColorBeforeButton.IsEnabled) { 1.0 } else { 0.5 })
+    }
+}
+
+function Invoke-GuiColorBar {
+    param([string]$Tag)
+    $g = $script:Gui; $d = $g.SelData
+    if ($g.Busy) { return }
+    if ($Tag -eq 'off' -and -not $d.Enabled) {
+        # още нищо не е запазено - просто се нулира
+        foreach ($s in $d.Screens) { $s.Values = New-ColorValues $null; $s.Fix = 'none'; $s.View = 'natural' }
+        $d.Before = $false
+        Update-GuiColor; Send-GuiColor -All
+        return
+    }
+    $d.Before = $false
+    if ($d.Tab -eq 'eye') { $d.Tab = 'auto' }
+    Send-GuiColor -All
+    Submit-GuiSelection $Tag
+}
+
+function Send-GuiColor {
+    # Праща на екрана това, което трябва да се вижда в момента. Самото прилагане е в отделна нишка - плъзгачът не чака видеокартата.
+    param([switch]$All)
+    $g = $script:Gui; $d = $g.SelData; $cur = Get-GuiColorScreen
+    $eye = ($d.Tab -eq 'eye' -and $d.EyeStep -ge 1 -and $d.EyeStep -le 3)
+    $unit = [PCOptColor.Plan]::Unit()
+    foreach ($s in $d.Screens) {
+        if (-not $All -and $s -ne $cur) { continue }
+        if ($s -eq $cur -and $eye) {
+            $f = $null
+            if ($d.EyeStep -ge 2) { $f = Get-ColorFix @{ Eye = $d.Try; Edid = $s.Edid } 'eye' }
+            $r = [PCOptColor.Maths]::Ramp((New-Object PCOptColor.Look), $f, $s.Base)
+        }
+        elseif ($s -eq $cur -and $d.Before) { $r = $s.Base; if (-not $r) { $r = [PCOptColor.Plan]::Linear() } }
+        else { $r = Get-ColorRamp $s }
+        [PCOptColor.Live]::Push($s.Dev, $r)
+    }
+    if ($eye -or $d.Before) { [PCOptColor.Live]::PushMatrix($unit) } else { [PCOptColor.Live]::PushMatrix((Get-ColorMatrix $d)) }
+}
+
+# ---------------------------------------------------------------- настройка с очи
+function Set-GuiColorEyeStep {
+    param([int]$Step)
+    $g = $script:Gui; $d = $g.SelData; $s = Get-GuiColorScreen
+    if ($Step -eq 1 -and $d.EyeStep -eq 0) {
+        $d.Try = @{ G = @(2.2, 2.2, 2.2); Sh = 0.0; Te = 0.0; Ti = 0.0; Round = 1 }
+        if ($s.Eye) { $d.Try.G = @($s.Eye.G); $d.Try.Sh = $s.Eye.Sh }
+    }
+    if ($Step -eq 3 -and $d.EyeStep -ne 3) { $d.Try.Te = 0.0; $d.Try.Ti = 0.0; $d.Try.Round = 1 }
+    if ($Step -eq 4) {
+        $s.Eye = @{ G = @($d.Try.G); Sh = $d.Try.Sh; Te = $d.Try.Te; Ti = $d.Try.Ti }
+        $s.Fix = 'eye'; $d.Main = $s.Id
+    }
+    $d.EyeStep = $Step
+    Update-GuiColor
+    $g.SelScroll.ScrollToTop()
+    Send-GuiColor
+}
+
+function Add-GuiColorEye {
+    $g = $script:Gui; $p = $g.Palette; $d = $g.SelData; $s = Get-GuiColorScreen
+    $card = New-GuiColorCard; $card.Padding = [System.Windows.Thickness]::new(22, 18, 22, 20)
+    $sp = $card.Child
+    [void]$g.SelList.Children.Add($card)
+    $next = 'Напред'; $back = 'Назад'
+    if ($d.EyeStep -ge 1 -and $d.EyeStep -le 3) { [void]$sp.Children.Add((New-GuiText ('Стъпка {0} от 3' -f $d.EyeStep) 13 $p.ACCENT 'SemiBold' 0)) }
+    switch ([int]$d.EyeStep) {
+        0 {
+            [void]$sp.Children.Add((New-GuiText 'Очите ти са по-добър уред от всяка обща настройка' 19 $p.TEXT 'SemiBold' 0))
+            [void]$sp.Children.Add((New-GuiText 'Три стъпки, около 2 минути. Накрая се знае как точно твоят екран греши при червено, зелено и синьо - и се поправя точно това.' 14 $p.MUTED 'Normal' 4))
+            [void]$sp.Children.Add((New-GuiText 'Преди да започнеш:' 14 $p.TEXT 'SemiBold' 14))
+            foreach ($x in 'Остави екрана да поработи поне 15 минути - студеният екран показва друго.', 'Нагласи обичайната си яркост и изключи „Нощна светлина“ и HDR.', 'Гледай екрана право отпред - при евтините панели цветът се мени, щом се наклониш.', 'Най-добре без слънце или силна лампа върху екрана.', 'Разделителната способност да е препоръчаната от Windows.') {
+                $l = [System.Windows.Controls.DockPanel]::new(); $l.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
+                $i = New-GuiIconText -Code 0xE73E -Size 13 -Color $p.OK; $i.Margin = [System.Windows.Thickness]::new(2, 3, 10, 0); $i.VerticalAlignment = 'Top'; [void]$l.Children.Add($i)
+                [void]$l.Children.Add((New-GuiText $x 14 $p.TEXT 'Normal' 0)); [void]$sp.Children.Add($l)
+            }
+            if ($s.Blur) { [void]$sp.Children.Add((New-GuiText 'ВНИМАНИЕ: този монитор е с друго мащабиране от главния и Windows размазва линиите от първата стъпка - резултатът няма да е верен. Направи го главен екран от „Настройки -> Екран“ и пусни програмата отново, или ползвай „По данните на екрана“.' 13.5 $p.WARN 'Normal' 12)) }
+            $next = 'Започни'; $back = ''
+        }
+        1 {
+            [void]$sp.Children.Add((New-GuiText 'Слей квадратчетата с линиите' 19 $p.TEXT 'SemiBold' 0))
+            [void]$sp.Children.Add((New-GuiText 'Отдръпни се на около метър или присвий очи. Мърдай плъзгача под всеки цвят, докато средното квадратче изчезне в линиите около него.' 14 $p.MUTED 'Normal' 4))
+            $wp = [System.Windows.Controls.WrapPanel]::new(); $wp.Margin = [System.Windows.Thickness]::new(0, 14, 0, 0); $wp.HorizontalAlignment = 'Center'
+            $g.ColorPatch = @(0, 0, 0)
+            foreach ($i in 0, 1, 2) { [void]$wp.Children.Add((New-GuiColorPatch $i ([double]$d.Try.G[$i]))) }
+            [void]$sp.Children.Add($wp)
+        }
+        2 {
+            [void]$sp.Children.Add((New-GuiText 'Покажи тъмното' 19 $p.TEXT 'SemiBold' 0))
+            [void]$sp.Children.Add((New-GuiText 'На черното поле има 8 квадрата, все по-светли надясно. Мърдай плъзгача, докато вторият отляво едва-едва се вижда, а черното си остава черно.' 14 $p.MUTED 'Normal' 4))
+            $bk = [System.Windows.Controls.Border]::new(); $bk.Background = New-GuiBrush '#000000'; $bk.CornerRadius = [System.Windows.CornerRadius]::new(10); $bk.Margin = [System.Windows.Thickness]::new(0, 14, 0, 6); $bk.Padding = [System.Windows.Thickness]::new(14, 40, 14, 40)
+            $u = [System.Windows.Controls.Primitives.UniformGrid]::new(); $u.Rows = 1
+            foreach ($v in 3, 6, 10, 14, 19, 25, 32, 40) { $q = [System.Windows.Shapes.Rectangle]::new(); $q.Height = 74; $q.Margin = [System.Windows.Thickness]::new(7, 0, 7, 0); $q.Fill = New-GuiBrush ('#{0:X2}{0:X2}{0:X2}' -f [int]$v); [void]$u.Children.Add($q) }
+            $bk.Child = $u; [void]$sp.Children.Add($bk)
+            $sl = [System.Windows.Controls.Slider]::new(); $sl.Style = $g.Window.FindResource('Slide'); $sl.Value = [double]$d.Try.Sh; $sl.MaxWidth = 520
+            $sl.Background = [System.Windows.Media.LinearGradientBrush]::new([System.Windows.Media.Colors]::Black, [System.Windows.Media.Colors]::DimGray, 0.0)
+            [System.Windows.Automation.AutomationProperties]::SetName($sl, 'Тъмното')
+            $sl.Add_ValueChanged({ $script:Gui.SelData.Try.Sh = [math]::Round([double]$this.Value); Send-GuiColor })
+            [void]$sp.Children.Add($sl)
+        }
+        3 {
+            [void]$sp.Children.Add((New-GuiText 'Намери чистото сиво' 19 $p.TEXT 'SemiBold' 0))
+            [void]$sp.Children.Add((New-GuiText 'Натисни квадрата, който ти изглежда най-близо до чисто сиво - без жълто, синьо, розово или зелено. За сравнение дръж бял лист хартия до екрана. Ако средният е най-чист, натисни него.' 14 $p.MUTED 'Normal' 4))
+            [void]$sp.Children.Add((New-GuiText ('Избор {0} от 3 - всеки път разликите стават по-малки' -f $d.Try.Round) 13 $p.TEXT 'SemiBold' 10))
+            [void]$sp.Children.Add((New-GuiColorTiles))
+            $next = 'Готово, средният е чист'
+        }
+        default {
+            [void]$sp.Children.Add((New-GuiText 'Екранът е премерен и поправен' 19 $p.TEXT 'SemiBold' 0))
+            $e = $s.Eye
+            $w = 'Бялото си беше наред.'
+            if ([math]::Abs($e.Te) -ge 4) { $w = $(if ($e.Te -gt 0) { 'Бялото синееше - стоплих го.' } else { 'Бялото жълтееше - изчистих го.' }) }
+            if ([math]::Abs($e.Ti) -ge 6) { $w += $(if ($e.Ti -gt 0) { ' Имаше зелен оттенък - махнах го.' } else { ' Имаше розов оттенък - махнах го.' }) }
+            [void]$sp.Children.Add((New-GuiText ('Гама: червено {0:N2}, зелено {1:N2}, синьо {2:N2} (вярното е {4:N2}). {3}' -f $e.G[0], $e.G[1], $e.G[2], $w, 2.2) 14 $p.TEXT 'Normal' 6))
+            [void]$sp.Children.Add((New-GuiText 'Сега избери как да изглежда - поправката остава под всеки вариант. Не забравяй накрая „Запази“.' 14 $p.MUTED 'Normal' 6))
+            $next = 'Избери как да изглежда'; $back = 'Направи го пак'
+        }
+    }
+    $bar = [System.Windows.Controls.StackPanel]::new(); $bar.Orientation = 'Horizontal'; $bar.HorizontalAlignment = 'Right'; $bar.Margin = [System.Windows.Thickness]::new(0, 18, 0, 0)
+    if ($back) { $b = [System.Windows.Controls.Button]::new(); $b.Content = $back; $b.Style = $g.Window.FindResource('Secondary'); $b.Add_Click({ $x = $script:Gui.SelData; if ($x.EyeStep -eq 4) { $x.EyeStep = 0; Set-GuiColorEyeStep 1 } else { Set-GuiColorEyeStep ($x.EyeStep - 1) } }); [void]$bar.Children.Add($b) }
+    $b = [System.Windows.Controls.Button]::new(); $b.Content = $next; $b.Style = $g.Window.FindResource('Primary'); $b.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0)
+    $b.Add_Click({ $x = $script:Gui.SelData; if ($x.EyeStep -eq 4) { Set-GuiColorTab 'auto' } else { Set-GuiColorEyeStep ($x.EyeStep + 1) } })
+    [void]$bar.Children.Add($b); [void]$sp.Children.Add($bar)
+}
+
+function New-GuiColorPatch {
+    # Линии през ред (точно половината светлина) и гладък квадрат в средата - щом се слеят, гамата на този цвят е измерена
+    param([int]$Ch, [double]$Gamma)
+    $g = $script:Gui; $p = $g.Palette
+    $sc = 1.0
+    try { $sc = [System.Windows.PresentationSource]::FromVisual($g.Window).CompositionTarget.TransformToDevice.M22 } catch { }
+    $px = [int][math]::Round(190 * $sc)
+    $im = [System.Windows.Controls.Image]::new()
+    $im.Source = [System.Windows.Media.Imaging.BitmapSource]::Create($px, $px, 96, 96, [System.Windows.Media.PixelFormats]::Bgra32, $null, [PCOptColor.Maths]::Lines($px, $px, $Ch), $px * 4)
+    $im.Width = $px / $sc; $im.Height = $px / $sc; $im.Stretch = 'Fill'
+    [System.Windows.Media.RenderOptions]::SetBitmapScalingMode($im, 'NearestNeighbor')
+    $gr = [System.Windows.Controls.Grid]::new(); $gr.Width = $im.Width; $gr.Height = $im.Height; $gr.UseLayoutRounding = $true; $gr.SnapsToDevicePixels = $true
+    [void]$gr.Children.Add($im)
+    $q = [System.Windows.Shapes.Rectangle]::new(); $q.Width = [math]::Round(84 * $sc) / $sc; $q.Height = $q.Width
+    [void]$gr.Children.Add($q); $g.ColorPatch[$Ch] = $q
+    $sp = [System.Windows.Controls.StackPanel]::new(); $sp.Margin = [System.Windows.Thickness]::new(12, 0, 12, 8); $sp.UseLayoutRounding = $true
+    [void]$sp.Children.Add($gr)
+    $sl = [System.Windows.Controls.Slider]::new(); $sl.Style = $g.Window.FindResource('Slide'); $sl.Minimum = 1.4; $sl.Maximum = 3.2; $sl.SmallChange = 0.02; $sl.LargeChange = 0.1; $sl.Value = $Gamma; $sl.Tag = $Ch; $sl.Margin = [System.Windows.Thickness]::new(0, 8, 0, 0)
+    $col = @('#FF3B30', '#34C759', '#2F6BFF')[$Ch]; $nm = @('Червено', 'Зелено', 'Синьо')[$Ch]
+    $sl.Background = [System.Windows.Media.LinearGradientBrush]::new([System.Windows.Media.Colors]::Black, [System.Windows.Media.ColorConverter]::ConvertFromString($col), 0.0)
+    [System.Windows.Automation.AutomationProperties]::SetName($sl, $nm)
+    $sl.Add_ValueChanged({ Set-GuiColorPatch ([int]$this.Tag) ([double]$this.Value) })
+    [void]$sp.Children.Add($sl)
+    $t = New-GuiText $nm 13.5 $p.TEXT 'SemiBold' 0; $t.HorizontalAlignment = 'Center'; [void]$sp.Children.Add($t)
+    Set-GuiColorPatch $Ch $Gamma
+    return $sp
+}
+
+function Set-GuiColorPatch {
+    param([int]$Ch, [double]$Gamma)
+    $g = $script:Gui
+    $g.SelData.Try.G[$Ch] = $Gamma
+    $c = [byte[]]@(0, 0, 0); $c[$Ch] = [byte][math]::Round([PCOptColor.Maths]::CodeOf($Gamma))
+    $g.ColorPatch[$Ch].Fill = [System.Windows.Media.SolidColorBrush]::new([System.Windows.Media.Color]::FromRgb($c[0], $c[1], $c[2]))
+}
+
+function New-GuiColorTiles {
+    # Девет сиви квадрата с малко различен оттенък: наляво по-студено, надясно по-топло, нагоре по-зелено, надолу по-розово
+    $g = $script:Gui; $d = $g.SelData
+    $step = @(@(26, 34), @(13, 17), @(6, 8))[[int]$d.Try.Round - 1]
+    $bk = [System.Windows.Controls.Border]::new(); $bk.Background = New-GuiBrush '#5C5C5C'; $bk.CornerRadius = [System.Windows.CornerRadius]::new(10); $bk.Padding = [System.Windows.Thickness]::new(12); $bk.Margin = [System.Windows.Thickness]::new(0, 10, 0, 0)
+    $bk.HorizontalAlignment = 'Center'
+    $u = [System.Windows.Controls.Primitives.UniformGrid]::new(); $u.Rows = 3; $u.Columns = 3
+    foreach ($y in -1, 0, 1) {
+        foreach ($x in -1, 0, 1) {
+            $l = New-Object PCOptColor.Look; $l.Te = $x * $step[0]; $l.Ti = $y * $step[1]
+            $w = [PCOptColor.Maths]::Gains($l)
+            $q = [System.Windows.Controls.Border]::new(); $q.Width = 150; $q.Height = 96; $q.Margin = [System.Windows.Thickness]::new(3); $q.CornerRadius = [System.Windows.CornerRadius]::new(6); $q.Cursor = 'Hand'
+            $q.Background = [System.Windows.Media.SolidColorBrush]::new([System.Windows.Media.Color]::FromRgb([byte](212 * $w[0]), [byte](212 * $w[1]), [byte](212 * $w[2])))
+            $q.Tag = ('{0}|{1}' -f $l.Te, $l.Ti)
+            $q.Add_MouseLeftButtonUp({ Select-GuiColorTile ([string]$this.Tag) })
+            [void]$u.Children.Add($q)
+        }
+    }
+    $bk.Child = $u
+    return $bk
+}
+
+function Select-GuiColorTile {
+    param([string]$Tag)
+    $d = $script:Gui.SelData
+    $x = $Tag.Split('|')
+    $d.Try.Te = [math]::Max(-100.0, [math]::Min(100.0, $d.Try.Te + [double]$x[0]))
+    $d.Try.Ti = [math]::Max(-100.0, [math]::Min(100.0, $d.Try.Ti + [double]$x[1]))
+    if ($d.Try.Round -ge 3) { Set-GuiColorEyeStep 4; return }
+    $d.Try.Round++
+    Update-GuiColor
+    Send-GuiColor
+}
+
 function Update-GuiMapMetrics {
     $g = $script:Gui; $p = $g.Palette; $d = $g.SelData
     $size = 0.0; $free = 0.0
@@ -16905,12 +17741,12 @@ function Enable-GameMode {
     Set-Content -LiteralPath $script:GameFile -Value (Get-GameWatchText) -Encoding UTF8 -ErrorAction Stop
     $arg = ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script:GameFile)
     $user = ('{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME)
-    $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+    $act = New-HiddenTaskAction $arg
     $trg = New-ScheduledTaskTrigger -AtLogOn -User $user
     $pr = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $script:GameTaskName -Action $act -Trigger $trg -Principal $pr -Settings $set -Description 'PC Optimizer: режим за игри (захранване и известия). Спира се от „Бързина → Режим за игри“.' -Force -ErrorAction Stop | Out-Null
-    Start-ScheduledTask -TaskName $script:GameTaskName -ErrorAction Stop
+    Start-HiddenTask $script:GameTaskName
 }
 
 function Disable-GameMode {
@@ -16926,12 +17762,14 @@ function Disable-GameMode {
 }
 
 function Sync-Background {
-    # Броячът на работния плот и режимът за игри: обновява програмите им отзад, ако кодът им е сменен. Веднъж на пускане.
+    # Броячът на работния плот, режимът за игри и цветовете: обновява програмите им отзад, ако кодът им е сменен. Веднъж на пускане.
     if ($script:BackSynced -or $script:IsAuto) { return }
     $script:BackSynced = $true
     if ([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { return }
-    try { Sync-StatsWidget } catch { }
-    try { Sync-GameMode } catch { }
+    try { Sync-StatsWidget } catch { Write-Log ('Брояч: ' + $_.Exception.Message) 'WARN' }
+    try { Sync-GameMode } catch { Write-Log ('Режим за игри: ' + $_.Exception.Message) 'WARN' }
+    try { Sync-ScreenColors } catch { Write-Log ('Цветове: ' + $_.Exception.Message) 'WARN' }
+    Repair-HiddenTask @($script:ThemeTaskName, $script:StatsTaskName, $script:GameTaskName, $script:ColorTaskName)
 }
 
 function Sync-GameMode {
@@ -16940,7 +17778,7 @@ function Sync-GameMode {
     if (-not $c.Enabled) { return }
     $same = $false
     try { $same = ((Test-Path -LiteralPath $script:GameFile) -and ((Get-Content -LiteralPath $script:GameFile -Raw -Encoding UTF8) -eq ((Get-GameWatchText) + [Environment]::NewLine))) } catch { }
-    if (-not $same -or -not (Get-ScheduledTask -TaskName $script:GameTaskName -ErrorAction SilentlyContinue)) { Enable-GameMode }
+    if (-not $same -or -not (Test-HiddenTask $script:GameTaskName)) { Enable-GameMode }
 }
 
 function Get-GameItems {
@@ -17052,6 +17890,946 @@ function Start-GameModeFlow {
         if ([string](Request-GuiCards -Mode 'opts' -Data $data) -ne 'again') { break }
     }
     Say ' Готово.' Green
+}
+
+# ============================================================================
+#  ЦВЕТОВЕ НА МОНИТОРА: поправка на екрана (по данните му или с очите ти), готови варианти и плъзгачи на живо
+#  Кривите (яркост, контраст, гама, топлота) са за всеки монитор поотделно, наситеността - за целия работен плот.
+#  Нищо в драйвера, профилите на Windows или самия монитор не се презаписва - затова връщането е пълно.
+# ============================================================================
+$script:ColorCfgFile  = Join-Path $script:AppDir 'color.json'        # какво си избрал
+$script:ColorPlanFile = Join-Path $script:AppDir 'color.dat'         # готовите криви - чете ги програмата отзад
+$script:ColorLiveFile = Join-Path $script:AppDir 'color-live.dat'    # само докато настройваш: за връщане след прекъсване
+$script:ColorFile     = Join-Path $script:AppDir 'ScreenColors.ps1'
+$script:ColorTaskName = 'PCOptimizer Screen Colors'
+$script:ColorKeys     = @('Br', 'Co', 'Ga', 'Sh', 'Sa', 'Te', 'Ti', 'R', 'G', 'B')
+$script:ColorCodeA = @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+namespace PCOptColor {
+public class Scr { public string Dev = ""; public string Id = ""; public string Name = ""; public bool Inner; public bool Hdr; public bool Main; public int X; public int Y; public int W; public int H; public int Real; }
+
+// Всичко, което пипа екрана, минава оттук (тестовете го сменят със свое)
+public class Io {
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateDCW(string drv, string dev, string port, IntPtr dm);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr h);
+    [DllImport("gdi32.dll")] static extern bool SetDeviceGammaRamp(IntPtr h, [In] ushort[] r);
+    [DllImport("gdi32.dll")] static extern bool GetDeviceGammaRamp(IntPtr h, [Out] ushort[] r);
+    [DllImport("Magnification.dll")] static extern bool MagInitialize();
+    [DllImport("Magnification.dll")] static extern bool MagUninitialize();
+    [DllImport("Magnification.dll")] static extern bool MagSetFullscreenColorEffect([In] float[] m);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct MONINFO { public int cb; public int L; public int T; public int R; public int B; public int wl; public int wt; public int wr; public int wb; public uint flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dev; }
+    delegate bool MonProc(IntPtr h, IntPtr dc, IntPtr rect, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonProc cb, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr h, ref MONINFO mi);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct DISPDEV { public int cb; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString; public int StateFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey; }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevicesW(string dev, uint n, ref DISPDEV d, uint flags);
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint np, [Out] byte[] paths, ref uint nm, [Out] byte[] modes, IntPtr topo);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo([In, Out] byte[] req);
+    [StructLayout(LayoutKind.Sequential)] struct LASTIN { public uint cb; public uint t; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTIN l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string dev, int mode, [In, Out] byte[] dm);
+    bool mag;
+    // От колко време никой не е пипал мишка или клавиш
+    public virtual uint Idle() { LASTIN l = new LASTIN(); l.cb = 8; if (!GetLastInputInfo(ref l)) { return 0; } return unchecked((uint)Environment.TickCount - l.t); }
+    // Истинската ширина в пиксели (Windows лъже програмите, ако мониторът е с друго мащабиране)
+    static int RealWidth(string dev) { try { byte[] d = new byte[220]; d[68] = 220; if (EnumDisplaySettingsW(dev, -1, d)) { return BitConverter.ToInt32(d, 172); } } catch { } return 0; }
+
+    static IntPtr Dc(string dev) {
+        IntPtr h = CreateDCW(null, dev, null, IntPtr.Zero);
+        if (h == IntPtr.Zero) { h = CreateDCW("DISPLAY", dev, null, IntPtr.Zero); }
+        if (h == IntPtr.Zero) { h = CreateDCW(dev, null, null, IntPtr.Zero); }
+        return h;
+    }
+    public virtual bool SetRamp(string dev, ushort[] r) {
+        IntPtr h = Dc(dev); if (h == IntPtr.Zero) { return false; }
+        try { return SetDeviceGammaRamp(h, r); } finally { DeleteDC(h); }
+    }
+    public virtual ushort[] GetRamp(string dev) {
+        IntPtr h = Dc(dev); if (h == IntPtr.Zero) { return null; }
+        try { ushort[] r = new ushort[768]; if (GetDeviceGammaRamp(h, r)) { return r; } return null; } finally { DeleteDC(h); }
+    }
+    // Наситеността: матрица за целия работен плот. Важи, докато работи програмата, която я е поставила.
+    public virtual bool SetMatrix(float[] m) {
+        if (IntPtr.Size == 4 && Environment.Is64BitOperatingSystem) { return false; }   // Windows не го дава на 32-битова програма
+        try { if (!mag) { mag = MagInitialize(); } return mag && MagSetFullscreenColorEffect(m); } catch { return false; }
+    }
+    public virtual void EndMatrix() {
+        if (!mag) { return; }
+        try { MagSetFullscreenColorEffect(Plan.Unit()); } catch { }
+        try { MagUninitialize(); } catch { }
+        mag = false;
+    }
+    static MONINFO[] Mons() {
+        List<MONINFO> l = new List<MONINFO>();
+        MonProc cb = delegate(IntPtr h, IntPtr dc, IntPtr r, IntPtr d) { MONINFO mi = new MONINFO(); mi.cb = Marshal.SizeOf(typeof(MONINFO)); if (GetMonitorInfoW(h, ref mi)) { l.Add(mi); } return true; };
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, cb, IntPtr.Zero); GC.KeepAlive(cb);
+        return l.ToArray();
+    }
+    // Евтина проверка дали нещо по екраните се е сменило
+    public virtual string Sig() {
+        StringBuilder sb = new StringBuilder();
+        foreach (MONINFO m in Mons()) { sb.Append(m.dev).Append(' ').Append(m.L).Append(',').Append(m.T).Append(',').Append(m.R).Append(',').Append(m.B).Append(';'); }
+        return sb.ToString();
+    }
+    static string Str(byte[] b, int at, int chars) { string s = Encoding.Unicode.GetString(b, at, chars * 2); int z = s.IndexOf('\0'); return z >= 0 ? s.Substring(0, z) : s; }
+    // \\?\DISPLAY#ABC1234#5&12ab&0&UID256#{...} -> DISPLAY#ABC1234#5&12ab&0&UID256
+    public static string ShortId(string path) {
+        if (string.IsNullOrEmpty(path)) { return ""; }
+        string s = path; if (s.StartsWith("\\\\?\\")) { s = s.Substring(4); }
+        int g = s.IndexOf("#{"); if (g > 0) { s = s.Substring(0, g); }
+        return s.Replace("|", "").ToUpperInvariant();
+    }
+    public virtual List<Scr> Screens() {
+        List<Scr> l = new List<Scr>(); Dictionary<string, Scr> by = new Dictionary<string, Scr>();
+        foreach (MONINFO m in Mons()) {
+            if (by.ContainsKey(m.dev)) { continue; }
+            Scr s = new Scr(); s.Dev = m.dev; s.X = m.L; s.Y = m.T; s.W = m.R - m.L; s.H = m.B - m.T; s.Main = (m.flags & 1) != 0; s.Real = RealWidth(m.dev);
+            by[m.dev] = s; l.Add(s);
+        }
+        try {
+            uint np, nm;
+            if (GetDisplayConfigBufferSizes(2, out np, out nm) == 0 && np > 0) {
+                byte[] pb = new byte[np * 72]; byte[] mb = new byte[nm * 64];
+                if (QueryDisplayConfig(2, ref np, pb, ref nm, mb, IntPtr.Zero) == 0) {
+                    for (int i = 0; i < np; i++) {
+                        int o = i * 72;
+                        byte[] src = new byte[84]; BitConverter.GetBytes(1).CopyTo(src, 0); BitConverter.GetBytes(84).CopyTo(src, 4); Array.Copy(pb, o, src, 8, 12);
+                        if (DisplayConfigGetDeviceInfo(src) != 0) { continue; }
+                        Scr s; if (!by.TryGetValue(Str(src, 20, 32), out s) || s.Id != "") { continue; }
+                        byte[] tgt = new byte[420]; BitConverter.GetBytes(2).CopyTo(tgt, 0); BitConverter.GetBytes(420).CopyTo(tgt, 4); Array.Copy(pb, o + 20, tgt, 8, 12);
+                        if (DisplayConfigGetDeviceInfo(tgt) == 0) {
+                            uint tech = BitConverter.ToUInt32(tgt, 24);
+                            s.Inner = (tech == 0x80000000 || tech == 6 || tech == 11 || tech == 13);
+                            s.Name = Str(tgt, 36, 64).Trim(); s.Id = ShortId(Str(tgt, 164, 128));
+                        }
+                        byte[] adv = new byte[32]; BitConverter.GetBytes(9).CopyTo(adv, 0); BitConverter.GetBytes(32).CopyTo(adv, 4); Array.Copy(pb, o + 20, adv, 8, 12);
+                        if (DisplayConfigGetDeviceInfo(adv) == 0) { s.Hdr = (BitConverter.ToUInt32(adv, 20) & 2) != 0; }
+                    }
+                }
+            }
+        } catch { }
+        foreach (Scr s in l) {
+            if (s.Id != "") { continue; }
+            try { DISPDEV d = new DISPDEV(); d.cb = Marshal.SizeOf(typeof(DISPDEV)); if (EnumDisplayDevicesW(s.Dev, 0, ref d, 1)) { s.Id = ShortId(d.DeviceID); if (s.Name == "") { s.Name = d.DeviceString; } } } catch { }
+            if (s.Id == "") { s.Id = s.Dev.Replace("\\", "").Replace(".", ""); }
+        }
+        return l;
+    }
+}
+
+// Записаното: готовите криви за всеки монитор и общата матрица. Обикновен текст, пише се наведнъж.
+public class Plan {
+    public bool On; public float[] Matrix; public Dictionary<string, ushort[]> Ramp = new Dictionary<string, ushort[]>(); public Dictionary<string, ushort[]> Base = new Dictionary<string, ushort[]>();
+    public static float[] Unit() { float[] m = new float[25]; for (int i = 0; i < 5; i++) { m[i * 6] = 1f; } return m; }
+    public static bool IsUnit(float[] m) { if (m == null) { return true; } float[] u = Unit(); for (int i = 0; i < 25; i++) { if (Math.Abs(m[i] - u[i]) > 0.004) { return false; } } return true; }
+    public static ushort[] Linear() { ushort[] r = new ushort[768]; for (int i = 0; i < 768; i++) { r[i] = (ushort)((i & 255) * 257); } return r; }
+    public static string Hex(ushort[] r) { StringBuilder sb = new StringBuilder(r.Length * 4); foreach (ushort v in r) { sb.Append(v.ToString("X4")); } return sb.ToString(); }
+    public static ushort[] UnHex(string s) {
+        if (s == null || s.Length != 3072) { return null; }
+        ushort[] r = new ushort[768];
+        for (int i = 0; i < 768; i++) { if (!ushort.TryParse(s.Substring(i * 4, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out r[i])) { return null; } }
+        return r;
+    }
+    public string Text() {
+        StringBuilder sb = new StringBuilder("PCOCOLOR1\r\non=" + (On ? "1" : "0") + "\r\n");
+        if (!IsUnit(Matrix)) { string[] p = new string[25]; for (int i = 0; i < 25; i++) { p[i] = Matrix[i].ToString("R", CultureInfo.InvariantCulture); } sb.Append("matrix=" + string.Join(",", p) + "\r\n"); }
+        foreach (KeyValuePair<string, ushort[]> k in Ramp) { sb.Append("ramp=" + k.Key + "|" + Hex(k.Value) + "\r\n"); }
+        foreach (KeyValuePair<string, ushort[]> k in Base) { sb.Append("base=" + k.Key + "|" + Hex(k.Value) + "\r\n"); }
+        return sb.Append("end\r\n").ToString();
+    }
+    public static Plan Parse(string text) {
+        if (text == null) { return null; }
+        string[] ln = text.Replace("\r", "").Trim().Split('\n');
+        if (ln.Length < 3 || ln[0].TrimStart('\uFEFF') != "PCOCOLOR1" || ln[ln.Length - 1] != "end") { return null; }
+        Plan p = new Plan();
+        foreach (string s in ln) {
+            int e = s.IndexOf('='); if (e < 0) { continue; }
+            string k = s.Substring(0, e), v = s.Substring(e + 1);
+            if (k == "on") { p.On = v == "1"; }
+            else if (k == "matrix") {
+                string[] f = v.Split(','); if (f.Length != 25) { return null; }
+                p.Matrix = new float[25]; for (int i = 0; i < 25; i++) { if (!float.TryParse(f[i], NumberStyles.Float, CultureInfo.InvariantCulture, out p.Matrix[i])) { return null; } }
+            }
+            else if (k == "ramp" || k == "base") {
+                int b = v.IndexOf('|'); if (b < 0) { return null; }
+                ushort[] r = UnHex(v.Substring(b + 1)); if (r == null) { return null; }
+                if (k == "ramp") { p.Ramp[v.Substring(0, b)] = r; } else { p.Base[v.Substring(0, b)] = r; }
+            }
+        }
+        return p;
+    }
+    public static Plan Read(string file) { try { return Parse(File.ReadAllText(file, Encoding.UTF8)); } catch { return null; } }
+    public static string Model(string id) { string[] p = id.Split('#'); return p.Length > 1 ? p[1] : id; }
+    // същият монитор; ако е в друг порт - единственият записан от същия модел
+    public static ushort[] Find(Dictionary<string, ushort[]> d, string id) {
+        ushort[] r; if (d.TryGetValue(id, out r)) { return r; }
+        ushort[] one = null; int n = 0; foreach (KeyValuePair<string, ushort[]> k in d) { if (Model(k.Key) == Model(id)) { one = k.Value; n++; } }
+        return n == 1 ? one : null;
+    }
+}
+
+// Имената, по които прозорецът и малката програма отзад се разбират кой държи цветовете
+public static class Sig {
+    [StructLayout(LayoutKind.Sequential)] struct SA { public int n; public IntPtr sd; public int inherit; }
+    [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr h; public uint m; public IntPtr w; public IntPtr l; public uint t; public int x; public int y; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateEventW(ref SA sa, bool manual, bool init, string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr OpenEventW(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll")] static extern bool SetEvent(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr h);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string s, uint rev, out IntPtr sd, IntPtr len);
+    [DllImport("user32.dll")] static extern uint MsgWaitForMultipleObjects(uint n, IntPtr[] h, bool all, uint ms, uint mask);
+    [DllImport("user32.dll")] static extern bool PeekMessageW(out MSG m, IntPtr h, uint a, uint b, uint rem);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG m);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG m);
+    public const string Live = "Local\\PCOptimizer_ColorLive";
+    public const string Wake = "Local\\PCOptimizer_ColorWake";
+    // PC Optimizer е с администраторски права, другата програма - не: затова обектът е отворен и за двете
+    public static IntPtr Make(string name) {
+        SA sa = new SA(); sa.n = Marshal.SizeOf(typeof(SA));
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("D:(A;;GA;;;AU)(A;;GA;;;SY)", 1, out sa.sd, IntPtr.Zero)) { sa.sd = IntPtr.Zero; }
+        try { return CreateEventW(ref sa, false, false, name); } finally { if (sa.sd != IntPtr.Zero) { LocalFree(sa.sd); } }
+    }
+    public static void Drop(IntPtr h) { if (h != IntPtr.Zero) { CloseHandle(h); } }
+    public static bool Exists(string name) { IntPtr h = OpenEventW(0x100000, false, name); if (h == IntPtr.Zero) { return false; } CloseHandle(h); return true; }
+    public static bool Poke(string name) { IntPtr h = OpenEventW(2, false, name); if (h == IntPtr.Zero) { return false; } SetEvent(h); CloseHandle(h); return true; }
+    public static void Set(IntPtr h) { if (h != IntPtr.Zero) { SetEvent(h); } }
+    public static void Wait(IntPtr h, uint ms) {
+        int from = Environment.TickCount;
+        while (true) {
+            uint gone = (uint)(Environment.TickCount - from); if (gone >= ms) { return; }
+            uint r = MsgWaitForMultipleObjects(1, new IntPtr[] { h }, false, ms - gone, 0x4FF);
+            if (r != 1) { if (r == 0xFFFFFFFF) { Thread.Sleep(200); } return; }
+            MSG m; while (PeekMessageW(out m, IntPtr.Zero, 0, 0, 1)) { TranslateMessage(ref m); DispatchMessageW(ref m); }
+        }
+    }
+}
+
+// Пазачът: държи записаните цветове след рестарт, сън, смяна на екрана или програма, която ги е нулирала
+public class Keeper {
+    public Io Hw = new Io(); public string File_; public string Log; public int Slow = 3000;
+    Plan plan; DateTime stamp; string sig; bool paused; int force; int last; List<Scr> scr = new List<Scr>(); Dictionary<string, ushort[]> back = new Dictionary<string, ushort[]>(); List<int> fights = new List<int>(); bool holding; int holdFrom; bool mxOn; bool away; int fresh;
+    public Keeper(string file, string log) { File_ = file; Log = log; last = Environment.TickCount; }
+    public void Say(string s) {
+        try { if (Log == null) { return; } FileInfo f = new FileInfo(Log); if (f.Exists && f.Length > 200000) { f.Delete(); } File.AppendAllText(Log, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + s + "\r\n", Encoding.UTF8); } catch { }
+    }
+    static bool Same(ushort[] a, ushort[] b) { for (int i = 0; i < 768; i++) { if (Math.Abs(a[i] - b[i]) > 256) { return false; } } return true; }
+    void Undo(Plan p) {
+        Hw.EndMatrix(); mxOn = false;
+        foreach (Scr s in Hw.Screens()) { if (Plan.Find(p.Ramp, s.Id) == null) { continue; } ushort[] b = Plan.Find(p.Base, s.Id); Hw.SetRamp(s.Dev, b == null ? Plan.Linear() : b); }
+    }
+    // Една проверка. Връща false, когато трябва да спре. now е в милисекунди.
+    public bool Step(bool live, int now) {
+        DateTime ts = File.Exists(File_) ? File.GetLastWriteTimeUtc(File_) : DateTime.MinValue;
+        if (ts == DateTime.MinValue) { if (plan != null && !live) { Undo(plan); } Hw.EndMatrix(); Say("няма записани цветове - спирам"); return false; }
+        if (ts != stamp) {
+            Plan p = Plan.Read(File_);
+            if (p != null) {
+                stamp = ts;
+                if (!p.On) { if (!live) { Undo(plan == null ? p : plan); } Hw.EndMatrix(); Say("изключено - върнати стандартните цветове"); return false; }
+                plan = p; if (force < 1) { force = 1; } Say("прочетени цветове за " + p.Ramp.Count + " екран(а)");
+            }
+        }
+        if (live) {
+            if (!paused) { paused = true; Hw.EndMatrix(); mxOn = false; Say("настройва се от прозореца - изчаквам"); }
+            last = now; return true;
+        }
+        if (paused) { paused = false; force = 2; holding = false; fights.Clear(); Say("поемам цветовете"); }
+        if (unchecked((uint)(now - last)) > 15000) { force = 3; holding = false; Say("събуждане - слагам ги отново"); }
+        last = now;
+        // екранът е гаснал или просто мина време: слагат се пак, защото някои драйвери ги губят, без да го кажат
+        uint idle = Hw.Idle(); if (idle > 55000) { away = true; } else if (away && idle < 10000) { away = false; if (force < 2) { force = 2; } }
+        if (force < 1 && !holding && unchecked((uint)(now - fresh)) > 300000) { force = 1; }
+        if (force > 0) { fresh = now; }
+        if (plan == null) { return true; }
+        string g = Hw.Sig();
+        if (g != sig) { if (sig != null) { force = 3; holding = false; Say("смяна на екраните"); } else if (force < 2) { force = 2; } sig = g; }
+        if (force > 0) { scr = Hw.Screens(); }
+        if (holding && unchecked((uint)(now - holdFrom)) > 120000) { holding = false; fights.Clear(); }
+        foreach (Scr s in scr) {
+            ushort[] want = Plan.Find(plan.Ramp, s.Id); if (want == null) { continue; }
+            ushort[] b; back.TryGetValue(s.Dev, out b);
+            if (force <= 0) {
+                if (holding) { continue; }
+                ushort[] cur = Hw.GetRamp(s.Dev);
+                if (cur == null || (b != null && Same(cur, b))) { continue; }
+                fights.Add(now); while (fights.Count > 0 && unchecked((uint)(now - fights[0])) > 60000) { fights.RemoveAt(0); }
+                if (fights.Count > 6) { holding = true; holdFrom = now; Say("друга програма непрекъснато сменя цветовете (нощна светлина, f.lux, игра) - изчаквам 2 минути"); continue; }
+            } else {
+                // леко различна крива преди истинската: някои драйвери пропускат „същата“ след сън
+                ushort[] t = (ushort[])want.Clone(); t[128] = (ushort)(t[128] > 600 ? t[128] - 512 : t[128] + 512); Hw.SetRamp(s.Dev, t);
+            }
+            bool ok = Hw.SetRamp(s.Dev, want); back[s.Dev] = Hw.GetRamp(s.Dev);
+            if (!ok) { Say("Windows не прие кривата за " + s.Dev + " (" + s.Name + ")"); }
+        }
+        if (force > 0) {
+            if (Plan.IsUnit(plan.Matrix)) { if (mxOn) { Hw.EndMatrix(); mxOn = false; } }
+            else { mxOn = Hw.SetMatrix(plan.Matrix); if (!mxOn) { Say("наситеността не се приложи"); } }
+            force--;
+        }
+        return true;
+    }
+    public void Run() {
+        IntPtr wake = Sig.Make(Sig.Wake);
+        Say("старт");
+        while (Step(Sig.Exists(Sig.Live), Environment.TickCount)) { Sig.Wait(wake, (uint)(force > 0 ? 1500 : Slow)); }
+        Sig.Drop(wake);
+    }
+}
+}
+'@
+$script:ColorCodeB = @'
+namespace PCOptColor {
+// Какво казва самият монитор за себе си
+public class Edid {
+    public bool Ok; public string Name = ""; public double Gamma; public double[] R; public double[] G; public double[] B; public double[] W; public bool Usual; public double Cover; public double Area; public int WhiteK; public int WCm; public int HCm; public int Year;
+    static double Xy(byte hi, int lo) { return ((hi << 2) | (lo & 3)) / 1024.0; }
+    public static Edid Read(byte[] e) {
+        Edid d = new Edid(); if (e == null || e.Length < 128 || e[0] != 0 || e[1] != 255 || e[7] != 0) { return d; }
+        int sum = 0; for (int i = 0; i < 128; i++) { sum += e[i]; } 
+        d.Gamma = e[23] == 255 ? 0 : (e[23] + 100) / 100.0; d.WCm = e[21]; d.HCm = e[22]; d.Year = 1990 + e[17];
+        d.R = new double[] { Xy(e[27], e[25] >> 6), Xy(e[28], e[25] >> 4) }; d.G = new double[] { Xy(e[29], e[25] >> 2), Xy(e[30], e[25]) };
+        d.B = new double[] { Xy(e[31], e[26] >> 6), Xy(e[32], e[26] >> 4) }; d.W = new double[] { Xy(e[33], e[26] >> 2), Xy(e[34], e[26]) };
+        for (int o = 54; o <= 108; o += 18) { if (e[o] == 0 && e[o + 1] == 0 && e[o + 3] == 0xFC) { System.Text.StringBuilder sb = new System.Text.StringBuilder(); for (int i = 5; i < 18 && e[o + i] != 10; i++) { if (e[o + i] >= 32 && e[o + i] < 127) { sb.Append((char)e[o + i]); } } d.Name = sb.ToString().Trim(); } }
+        d.Area = Tri(d.R, d.G, d.B);
+        // смислени ли са: червеното вдясно, зеленото горе, синьото долу, бялото вътре
+        d.Ok = (sum & 255) == 0 && d.R[0] > 0.45 && d.R[0] < 0.75 && d.R[1] > 0.25 && d.R[1] < 0.42 && d.G[1] > 0.45 && d.G[1] < 0.85 && d.G[0] > 0.1 && d.G[0] < 0.42 && d.B[0] > 0.1 && d.B[0] < 0.2 && d.B[1] > 0.02 && d.B[1] < 0.2 && d.W[0] > 0.26 && d.W[0] < 0.37 && d.W[1] > 0.27 && d.W[1] < 0.4;
+        if (d.Ok) { d.Cover = Clip(d) / Tri(Maths.SR, Maths.SG, Maths.SB); d.Usual = Near(d.R, Maths.SR) && Near(d.G, Maths.SG) && Near(d.B, Maths.SB); d.WhiteK = (int)Maths.Cct(d.W[0], d.W[1]); }
+        return d;
+    }
+    static bool Near(double[] a, double[] b) { return Math.Abs(a[0] - b[0]) < 0.004 && Math.Abs(a[1] - b[1]) < 0.004; }
+    static double Tri(double[] a, double[] b, double[] c) { return Math.Abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2; }
+    // каква част от триъгълника на sRGB покрива екранът (рязане на многоъгълник)
+    static double Clip(Edid d) {
+        List<double[]> p = new List<double[]>(); p.Add(Maths.SR); p.Add(Maths.SG); p.Add(Maths.SB); double[][] c = new double[][] { d.R, d.G, d.B };
+        double o = (c[1][0] - c[0][0]) * (c[2][1] - c[0][1]) - (c[2][0] - c[0][0]) * (c[1][1] - c[0][1]); if (o < 0) { double[] t = c[1]; c[1] = c[2]; c[2] = t; }
+        for (int i = 0; i < 3 && p.Count > 2; i++) {
+            double[] a = c[i], b = c[(i + 1) % 3]; List<double[]> q = new List<double[]>();
+            for (int k = 0; k < p.Count; k++) {
+                double[] s = p[k], e = p[(k + 1) % p.Count];
+                double ds = (b[0] - a[0]) * (s[1] - a[1]) - (b[1] - a[1]) * (s[0] - a[0]), de = (b[0] - a[0]) * (e[1] - a[1]) - (b[1] - a[1]) * (e[0] - a[0]);
+                if (ds >= 0) { q.Add(s); }
+                if ((ds >= 0) != (de >= 0)) { double t = ds / (ds - de); q.Add(new double[] { s[0] + t * (e[0] - s[0]), s[1] + t * (e[1] - s[1]) }); }
+            }
+            p = q;
+        }
+        double sum = 0; for (int i = 0; i < p.Count; i++) { double[] a = p[i], b = p[(i + 1) % p.Count]; sum += a[0] * b[1] - b[0] * a[1]; } return Math.Abs(sum) / 2;
+    }
+}
+
+// Плъзгачите: -100..100, 0 = без промяна
+public class Look { public double Br; public double Co; public double Ga; public double Sh; public double Sa; public double Te; public double Ti; public double R; public double G; public double B; }
+// Поправката на самия екран: гама за всеки цвят, баланс на бялото и цветовата гама
+public class Fix { public double[] G = new double[] { 2.2, 2.2, 2.2 }; public double[] W = new double[] { 1, 1, 1 }; public double Sh; public double[] M; public bool Any; }
+
+public static class Maths {
+    public static readonly double[] SR = { 0.64, 0.33 }; public static readonly double[] SG = { 0.30, 0.60 }; public static readonly double[] SB = { 0.15, 0.06 }; public static readonly double[] D65 = { 0.3127, 0.3290 };
+    static double Cl(double v, double a, double b) { return v < a ? a : (v > b ? b : v); }
+    // ---- матрици 3x3 (по редове)
+    public static double[] Mul(double[] a, double[] b) { double[] r = new double[9]; for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j]; } } return r; }
+    public static double[] Vec(double[] a, double[] v) { return new double[] { a[0] * v[0] + a[1] * v[1] + a[2] * v[2], a[3] * v[0] + a[4] * v[1] + a[5] * v[2], a[6] * v[0] + a[7] * v[1] + a[8] * v[2] }; }
+    public static double[] Inv(double[] m) {
+        double a = m[4] * m[8] - m[5] * m[7], b = m[5] * m[6] - m[3] * m[8], c = m[3] * m[7] - m[4] * m[6], d = m[0] * a + m[1] * b + m[2] * c;
+        return new double[] { a / d, (m[2] * m[7] - m[1] * m[8]) / d, (m[1] * m[5] - m[2] * m[4]) / d, b / d, (m[0] * m[8] - m[2] * m[6]) / d, (m[2] * m[3] - m[0] * m[5]) / d, c / d, (m[1] * m[6] - m[0] * m[7]) / d, (m[0] * m[4] - m[1] * m[3]) / d };
+    }
+    static double[] Xyz(double[] p) { return new double[] { p[0] / p[1], 1, (1 - p[0] - p[1]) / p[1] }; }
+    public static double[] ToXyz(double[] r, double[] g, double[] b, double[] w) {
+        double[] a = Xyz(r), c = Xyz(g), d = Xyz(b); double[] m = { a[0], c[0], d[0], a[1], c[1], d[1], a[2], c[2], d[2] }; double[] s = Vec(Inv(m), Xyz(w));
+        return new double[] { m[0] * s[0], m[1] * s[1], m[2] * s[2], m[3] * s[0], m[4] * s[1], m[5] * s[2], m[6] * s[0], m[7] * s[1], m[8] * s[2] };
+    }
+    static readonly double[] Brad = { 0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296 };
+    static double[] Adapt(double[] from, double[] to) { double[] a = Vec(Brad, Xyz(from)), b = Vec(Brad, Xyz(to)); double[] d = { b[0] / a[0], 0, 0, 0, b[1] / a[1], 0, 0, 0, b[2] / a[2] }; return Mul(Inv(Brad), Mul(d, Brad)); }
+    public static double Cct(double x, double y) { double n = (x - 0.3320) / (0.1858 - y); return 449 * n * n * n + 3525 * n * n + 6823.3 * n + 5520.33; }
+    static double[] White(double k) {
+        double x, t = 1000 / k;
+        if (k >= 4000) { x = k <= 7000 ? 0.244063 + 0.09911 * t + 2.9678 * t * t - 4.6070 * t * t * t : 0.237040 + 0.24748 * t + 1.9018 * t * t - 2.0064 * t * t * t; double yd = -3 * x * x + 2.87 * x - 0.275; if (k >= 5000) { return new double[] { x, yd }; } double[] p = Planck(k); double f = (k - 4000) / 1000; return new double[] { p[0] + f * (x - p[0]), p[1] + f * (yd - p[1]) }; }
+        return Planck(k);
+    }
+    static double[] Planck(double k) { double t = 1000 / k, x = -0.2661239 * t * t * t - 0.2343589 * t * t + 0.8776956 * t + 0.179910, y; y = k < 2222 ? -1.1063814 * x * x * x - 1.34811020 * x * x + 2.18555832 * x - 0.20219683 : -0.9549476 * x * x * x - 1.37418593 * x * x + 2.09137015 * x - 0.16748867; return new double[] { x, y }; }
+    // Топлота: -100 = около 10 000 K, 0 = 6500 K, 100 = около 3400 K (равни стъпки за окото)
+    public static double Kelvin(double te) { double m = 1e6 / 6504; m += te > 0 ? te / 100 * (1e6 / 3400 - m) : te / 100 * (m - 1e6 / 10000); return 1e6 / m; }
+    static readonly double[] SInv = Inv(ToXyz(SR, SG, SB, D65));
+    // Колко от всеки цвят да остане (в кодирани стойности), най-силният е 1
+    public static double[] Gains(Look l) {
+        double[] a = Vec(SInv, Xyz(White(Kelvin(l.Te)))), z = Vec(SInv, Xyz(White(6504))); double[] g = new double[3];
+        for (int i = 0; i < 3; i++) { g[i] = Math.Pow(Math.Max(0.02, a[i] / z[i]), 1 / 2.2); }
+        double ti = l.Ti / 100 * 0.14; if (ti > 0) { g[1] *= 1 - ti; } else { g[0] *= 1 + ti; g[2] *= 1 + ti; }
+        g[0] *= 1 + l.R / 100 * 0.3; g[1] *= 1 + l.G / 100 * 0.3; g[2] *= 1 + l.B / 100 * 0.3;
+        double mx = Math.Max(g[0], Math.Max(g[1], g[2])); for (int i = 0; i < 3; i++) { g[i] /= mx; } return g;
+    }
+    // Една стойност през плъзгачите (без цвета)
+    public static double Tone(double x, Look l) {
+        x = Math.Pow(x, Math.Pow(2, -l.Ga / 100 * 0.8));
+        if (l.Br > 0) { x = 1 - Math.Pow(1 - x, 1 + l.Br / 100 * 0.7); }
+        x += Toe(l.Sh) * x * Math.Pow(1 - x, 3);
+        double c = l.Co / 100 * 0.8; x = x + c * (x * x * (3 - 2 * x) - x);
+        if (l.Br < 0) { x *= 1 + l.Br / 100 * 0.4; }
+        return Cl(x, 0, 1);
+    }
+    static double Toe(double sh) { return sh > 0 ? sh / 100 * 2.2 : sh / 100 * 0.9; }
+    // Готовата крива за монитора: плъзгачи -> поправка на екрана -> каквото е било заредено от Windows
+    public static ushort[] Ramp(Look l, Fix f, ushort[] bas) {
+        double[] g = Gains(l); double[][] o = new double[3][]; ushort[] r = new ushort[768];
+        for (int c = 0; c < 3; c++) {
+            double gc = f == null ? 2.2 : Cl(f.G[c], 1.2, 3.6), wc = f == null ? 1 : Math.Pow(Cl(f.W[c], 0.3, 1), 1 / gc), sh = f == null ? 0 : Toe(f.Sh);
+            for (int i = 0; i < 256; i++) {
+                double x = Tone(i / 255.0, l) * g[c]; x += sh * x * Math.Pow(1 - x, 3);
+                x = wc * Math.Pow(Cl(x, 0, 1), 2.2 / gc);
+                if (bas != null) { double p = x * 255; int k = (int)p; if (k > 254) { k = 254; } x = (bas[c * 256 + k] + (p - k) * (bas[c * 256 + k + 1] - bas[c * 256 + k])) / 65535.0; }
+                // Windows тихо отказва крива, която се отклонява с над половината - стоим вътре в границата
+                double v = Cl(x * 65535, i * 256 - 32400, i * 256 + 32400); v = Cl(v, 0, 65535);
+                ushort u = (ushort)Math.Round(v); if (i > 0 && u < r[c * 256 + i - 1]) { u = r[c * 256 + i - 1]; } r[c * 256 + i] = u;
+            }
+        }
+        return r;
+    }
+    // От цветовете на sRGB към цветовете на този екран; сивото си остава сиво. Силата е ограничена, за да не се губят детайли в наситените цветове.
+    public static double[] Gamut(Edid e, double max) {
+        if (e == null || !e.Ok || e.Usual) { return null; }
+        double[] m = Mul(Inv(ToXyz(e.R, e.G, e.B, e.W)), Mul(Adapt(D65, e.W), ToXyz(SR, SG, SB, D65)));
+        double top = Math.Max(m[0], Math.Max(m[4], m[8])), t = top > max ? (max - 1) / (top - 1) : 1;
+        for (int i = 0; i < 9; i++) { double u = i % 4 == 0 ? 1 : 0; m[i] = u + t * (m[i] - u); if (double.IsNaN(m[i]) || Math.Abs(m[i]) > 3) { return null; } } return m;
+    }
+    // Матрицата за целия екран: наситеност + поправка на цветовата гама
+    public static float[] Matrix(double sa, double[] gamut) {
+        double k = 1 + (sa > 0 ? sa * 0.9 : sa) / 100; double[] w = { 0.299, 0.587, 0.114 }, s = new double[9];
+        for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { s[i * 3 + j] = (1 - k) * w[j] + (i == j ? k : 0); } }
+        if (gamut != null) { s = Mul(gamut, s); }
+        float[] m = Plan.Unit(); for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { m[j * 5 + i] = (float)s[i * 3 + j]; } } return m;
+    }
+    // Поправка само от данните на монитора
+    public static Fix Auto(Edid e) {
+        Fix f = new Fix(); if (e == null || !e.Ok) { return f; }
+        if (e.Gamma >= 1.8 && e.Gamma <= 2.8) { f.G = new double[] { e.Gamma, e.Gamma, e.Gamma }; }
+        double[] w = Vec(Inv(ToXyz(e.R, e.G, e.B, e.W)), Xyz(D65)); double mx = Math.Max(w[0], Math.Max(w[1], w[2]));
+        if (w[0] > 0 && w[1] > 0 && w[2] > 0) { for (int i = 0; i < 3; i++) { f.W[i] = w[i] / mx; } if (Math.Min(f.W[0], Math.Min(f.W[1], f.W[2])) > 0.985) { f.W = new double[] { 1, 1, 1 }; } }
+        f.M = Gamut(e, 1.32); f.Any = f.M != null || Math.Abs(f.G[0] - 2.2) > 0.03 || f.W[0] + f.W[1] + f.W[2] < 2.99; return f;
+    }
+    // Каква гама има екранът, щом сивото с тази стойност изглежда като редуващи се черни и бели линии
+    public static double GammaOf(double code) { return Math.Log(0.5) / Math.Log(Cl(code, 100, 240) / 255); }
+    public static double CodeOf(double gamma) { return 255 * Math.Pow(0.5, 1 / gamma); }
+    // Какво е било заредено преди нас: разумна калибрация (от производителя) се пази отдолу, всичко друго се брои за нулирано
+    public static ushort[] Sane(ushort[] r) {
+        if (r == null) { return null; } bool lin = true;
+        for (int c = 0; c < 3; c++) { for (int i = 0; i < 256; i++) { int v = r[c * 256 + i], d = Math.Abs(v - i * 257); if (d > 7800) { return null; } if (d > 512) { lin = false; } if (i > 0 && v < r[c * 256 + i - 1]) { return null; } } }
+        return lin ? null : r;
+    }
+    // Линиите за настройката с очи: редуват се светъл и черен ред, пиксел по пиксел
+    public static byte[] Lines(int w, int h, int ch) { byte[] b = new byte[w * h * 4]; for (int y = 0; y < h; y++) { for (int x = 0; x < w; x++) { int o = (y * w + x) * 4; b[o + 3] = 255; if ((y & 1) == 0) { if (ch == 3) { b[o] = 255; b[o + 1] = 255; b[o + 2] = 255; } else { b[o + 2 - ch] = 255; } } } } return b; }
+}
+
+// Показва на живо: прозорецът само казва какво иска, а бавната част върви тук
+public static class Live {
+    public static Io Hw = new Io(); public static bool On; public static string Error = ""; public static bool MatrixOk = true; public static int Count;
+    static readonly object gate = new object(); static Dictionary<string, ushort[]> want = new Dictionary<string, ushort[]>(), first = new Dictionary<string, ushort[]>(), done = new Dictionary<string, ushort[]>(); static float[] wantM, doneM; static bool stop, keep; static IntPtr ev, live; static System.Threading.Thread th;
+    static bool hooked;
+    // end: към какво се връщат екраните, ако нищо не се запази
+    public static void Start(System.Collections.IDictionary end) {
+        lock (gate) {
+            if (On) { return; }
+            if (!hooked) { hooked = true; AppDomain.CurrentDomain.ProcessExit += delegate { Stop(); }; }
+            want.Clear(); done.Clear(); first.Clear(); wantM = null; doneM = null; stop = false; keep = false; Error = ""; MatrixOk = true; Count = 0;
+            foreach (System.Collections.DictionaryEntry e in end) { first[(string)e.Key] = (ushort[])e.Value; }
+            ev = Sig.Make(null); live = Sig.Make(Sig.Live); Sig.Poke(Sig.Wake); On = true;
+            th = new System.Threading.Thread(Loop); th.IsBackground = true; th.SetApartmentState(System.Threading.ApartmentState.STA); th.Start();
+        }
+    }
+    public static void Push(string dev, ushort[] r) { lock (gate) { if (!On) { return; } want[dev] = r; Sig.Set(ev); } }
+    public static void PushMatrix(float[] m) { lock (gate) { if (!On) { return; } wantM = m; Sig.Set(ev); } }
+    // към какво да се върне след запазване
+    public static void SetEnd(string dev, ushort[] r) { lock (gate) { first[dev] = r; } }
+    static void Loop() {
+        while (true) {
+            Sig.Wait(ev, 1000); bool bye; KeyValuePair<string, ushort[]>[] jobs; float[] m;
+            lock (gate) { bye = stop; jobs = new KeyValuePair<string, ushort[]>[want.Count]; int n = 0; foreach (KeyValuePair<string, ushort[]> k in want) { jobs[n++] = k; } want.Clear(); m = wantM; }
+            if (bye) { break; }
+            foreach (KeyValuePair<string, ushort[]> j in jobs) { Put(j.Key, j.Value); }
+            if (m != doneM) {
+                doneM = m;
+                try { if (Plan.IsUnit(m)) { Hw.EndMatrix(); } else { MatrixOk = Hw.SetMatrix(m); } } catch { MatrixOk = false; }
+            }
+        }
+        Hw.EndMatrix();
+        foreach (KeyValuePair<string, ushort[]> k in first) { Hw.SetRamp(k.Key, k.Value); }
+    }
+    static void Put(string dev, ushort[] r) {
+        try {
+            bool ok = Hw.SetRamp(dev, r); Count++; ushort[] b = Hw.GetRamp(dev);
+            if (ok && b != null) { int d = 0; for (int i = 0; i < 768; i++) { d = Math.Max(d, Math.Abs(b[i] - r[i])); } if (d > 3000) { ok = false; } }
+            Error = ok ? "" : dev; done[dev] = r;
+        } catch { Error = dev; }
+    }
+    public static void Stop() {
+        System.Threading.Thread t;
+        lock (gate) { if (!On) { return; } On = false; stop = true; Sig.Set(ev); t = th; }
+        if (t != null && t.ManagedThreadId != System.Threading.Thread.CurrentThread.ManagedThreadId) { t.Join(2500); }
+        lock (gate) { Sig.Drop(live); live = IntPtr.Zero; Sig.Drop(ev); ev = IntPtr.Zero; Sig.Poke(Sig.Wake); }
+    }
+}
+
+// Подсветката на външен монитор (през кабела, DDC/CI)
+public static class Ddc {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct PM { public IntPtr h; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string d; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct MI { public int cb; public int L; public int T; public int R; public int B; public int wl; public int wt; public int wr; public int wb; public uint flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dev; }
+    delegate bool MonProc(IntPtr h, IntPtr dc, IntPtr rect, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonProc cb, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr h, ref MI mi);
+    [DllImport("dxva2.dll")] static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr h, out uint n);
+    [DllImport("dxva2.dll", CharSet = CharSet.Unicode)] static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr h, uint n, [Out] PM[] m);
+    [DllImport("dxva2.dll")] static extern bool DestroyPhysicalMonitor(IntPtr h);
+    [DllImport("dxva2.dll")] static extern bool GetMonitorBrightness(IntPtr h, out uint min, out uint cur, out uint max);
+    [DllImport("dxva2.dll")] static extern bool SetMonitorBrightness(IntPtr h, uint v);
+    static PM[] Open(string dev) {
+        IntPtr hm = IntPtr.Zero; MonProc cb = delegate(IntPtr h, IntPtr dc, IntPtr r, IntPtr d) { MI mi = new MI(); mi.cb = Marshal.SizeOf(typeof(MI)); if (GetMonitorInfoW(h, ref mi) && mi.dev == dev) { hm = h; return false; } return true; };
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, cb, IntPtr.Zero); GC.KeepAlive(cb);
+        uint n; if (hm == IntPtr.Zero || !GetNumberOfPhysicalMonitorsFromHMONITOR(hm, out n) || n == 0) { return new PM[0]; }
+        PM[] p = new PM[n]; if (!GetPhysicalMonitorsFromHMONITOR(hm, n, p)) { return new PM[0]; } return p;
+    }
+    // в проценти; -1 = мониторът не го позволява
+    public static int Get(string dev) { int v = -1; try { foreach (PM p in Open(dev)) { uint a, c, b; if (v < 0 && GetMonitorBrightness(p.h, out a, out c, out b) && b > a) { v = (int)Math.Round((c - a) * 100.0 / (b - a)); } DestroyPhysicalMonitor(p.h); } } catch { } return v; }
+    public static bool Set(string dev, int pct) { bool ok = false; try { foreach (PM p in Open(dev)) { uint a, c, b; if (GetMonitorBrightness(p.h, out a, out c, out b) && b > a) { ok = SetMonitorBrightness(p.h, (uint)Math.Round(a + (b - a) * Math.Max(0, Math.Min(100, pct)) / 100.0)); } DestroyPhysicalMonitor(p.h); } } catch { } return ok; }
+}
+}
+'@
+$script:ColorWatchCode = @'
+# PC Optimizer - цветове на монитора.
+# Малка програма отзад: слага записаните цветове при влизане в Windows и ги пази след сън, смяна на екрана
+# или игра, която ги е сменила. Маха се от PC Optimizer: „Вид и удобство -> Цветове на монитора -> Върни стандартното“.
+$ErrorActionPreference = 'SilentlyContinue'
+$mx = New-Object System.Threading.Mutex($false, 'Local\PCOptimizer_ScreenColors')
+$own = $false
+try { $own = $mx.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $own = $true }
+if (-not $own) { exit }
+try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal' } catch { }
+#CODE#
+$k = New-Object PCOptColor.Keeper((Join-Path $PSScriptRoot 'color.dat'), (Join-Path $env:TEMP 'PCOptimizer-ScreenColors.log'))
+$k.Run()
+'@
+
+# Готовите варианти. Само плъзгачи - поправката на екрана остава отделно под тях.
+$script:ColorPresets = @(
+    @{ Key = 'natural'; Name = 'Естествени'; Icon = 0xE73E; Desc = 'Както са записани - за снимки и всеки ден'; Look = @{} }
+    @{ Key = 'pale'; Name = 'За избелял екран'; Icon = 0xE706; Desc = 'По-плътни цветове и по-дълбоко черно'; Look = @{ Ga = -24; Co = 26; Sa = 26; Te = 4 } }
+    @{ Key = 'blue'; Name = 'Без син оттенък'; Icon = 0xE9CA; Desc = 'Бялото спира да синее - често при лаптопите'; Look = @{ Te = 22; Sa = 6 } }
+    @{ Key = 'yellow'; Name = 'Без жълт оттенък'; Icon = 0xEB42; Desc = 'Бялото става по-чисто и студено'; Look = @{ Te = -24; Sa = 4 } }
+    @{ Key = 'dark'; Name = 'За тъмен екран'; Icon = 0xE793; Desc = 'По-светло, без бялото да се губи'; Look = @{ Ga = 26; Sh = 20; Co = 8; Sa = 8 } }
+    @{ Key = 'vivid'; Name = 'Живи цветове'; Icon = 0xE790; Desc = 'По-сочно и по-контрастно'; Look = @{ Sa = 34; Co = 22 } }
+    @{ Key = 'film'; Name = 'Филми'; Icon = 0xE8B2; Desc = 'Топло, меко и с дълбоки сенки'; Look = @{ Co = 16; Te = 14; Sa = 8; Ga = -6 } }
+    @{ Key = 'game'; Name = 'Игри'; Icon = 0xE7FC; Desc = 'Вижда се и в тъмните места'; Look = @{ Sh = 42; Ga = 8; Sa = 16; Co = 6 } }
+    @{ Key = 'read'; Name = 'Четене и работа'; Icon = 0xE82D; Desc = 'По-меко бяло, за да не уморява'; Look = @{ Te = 34; Co = -10; Br = -10 } }
+    @{ Key = 'night'; Name = 'Вечер'; Icon = 0xE708; Desc = 'Много топло и приглушено'; Look = @{ Te = 78; Br = -18; Co = -6 } }
+)
+
+function Initialize-ColorNative {
+    if ('PCOptColor.Maths' -as [type]) { return $true }
+    try { Add-Type -TypeDefinition ($script:ColorCodeA + "`n" + $script:ColorCodeB) -Language CSharp -IgnoreWarnings -ErrorAction Stop; return $true }
+    catch { Write-Log ('Цветовете на монитора не могат да се заредят: ' + $_.Exception.Message) 'ERROR'; return $false }
+}
+
+function Get-ColorWatchText { return $script:ColorWatchCode.Replace('#CODE#', ("Add-Type -IgnoreWarnings -TypeDefinition @'`n" + $script:ColorCodeA + "`n'@")) }
+
+function New-ColorValues {
+    # Стойностите на плъзгачите от каквото има (готов вариант, запис на диска) - винаги пълни и в границите
+    param($From)
+    $o = @{}
+    foreach ($k in $script:ColorKeys) {
+        $v = 0.0
+        try { if ($From -and $null -ne $From.$k) { $v = [double]$From.$k } } catch { }
+        $o[$k] = [math]::Max(-100.0, [math]::Min(100.0, [math]::Round($v)))
+    }
+    return $o
+}
+
+function ConvertTo-ColorLook {
+    param($Values)
+    $l = New-Object PCOptColor.Look
+    foreach ($k in $script:ColorKeys) { $l.$k = [double]$Values[$k] }
+    return $l
+}
+
+function ConvertTo-ColorEye {
+    # Измереното с очи: гама за червено, зелено и синьо, тъмното и бялото
+    param($From)
+    if (-not $From -or @($From.G).Count -ne 3) { return $null }
+    $e = @{ G = @(); Sh = 0.0; Te = 0.0; Ti = 0.0 }
+    foreach ($x in $From.G) { $e.G += [math]::Max(1.3, [math]::Min(3.4, [double]$x)) }
+    foreach ($k in 'Sh', 'Te', 'Ti') { if ($null -ne $From.$k) { $e[$k] = [math]::Max(-100.0, [math]::Min(100.0, [double]$From.$k)) } }
+    return $e
+}
+
+function Get-ColorConfig {
+    $c = @{ Enabled = $false; Main = ''; Screens = @{}; Mine = @() }
+    $j = Read-GameJson $script:ColorCfgFile
+    if (-not $j) { return $c }
+    $c.Enabled = [bool]$j.Enabled; $c.Main = [string]$j.Main
+    foreach ($s in @($j.Screens | Where-Object { $_ -and $_.Id })) {
+        $c.Screens[[string]$s.Id] = @{ Name = [string]$s.Name; Values = (New-ColorValues $s.Values); Fix = [string]$s.Fix; View = [string]$s.View; Eye = (ConvertTo-ColorEye $s.Eye); Base = [string]$s.Base; Light = $s.Light }
+    }
+    $c.Mine = @($j.Mine | Where-Object { $_ -and $_.Name } | ForEach-Object { @{ Key = [string]$_.Key; Name = [string]$_.Name; Look = (New-ColorValues $_.Look) } })
+    return $c
+}
+
+function Save-ColorConfig {
+    param($Cfg)
+    if (-not (Test-Path -LiteralPath $script:AppDir)) { New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null }
+    $o = [ordered]@{ Enabled = [bool]$Cfg.Enabled; Main = [string]$Cfg.Main; Screens = @(); Mine = @() }
+    foreach ($id in @($Cfg.Screens.Keys)) {
+        $s = $Cfg.Screens[$id]
+        $o.Screens += [pscustomobject]@{ Id = $id; Name = $s.Name; Values = [pscustomobject]$s.Values; Fix = $s.Fix; View = $s.View; Eye = $(if ($s.Eye) { [pscustomobject]$s.Eye }); Base = [string]$s.Base; Light = $s.Light }
+    }
+    foreach ($m in $Cfg.Mine) { $o.Mine += [pscustomobject]@{ Key = $m.Key; Name = $m.Name; Look = [pscustomobject]$m.Look } }
+    Write-TextFileAtomic -Path $script:ColorCfgFile -Text (ConvertTo-Json -InputObject ([pscustomobject]$o) -Depth 6)
+}
+
+function Get-ColorEdidBytes {
+    # Данните, които самият монитор е дал на Windows (само четене)
+    param([string]$Id)
+    try { return [byte[]](Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Enum\{0}\Device Parameters' -f $Id.Replace('#', '\')) -Name 'EDID' -ErrorAction Stop).EDID } catch { return $null }
+}
+
+function Get-ColorScreens {
+    # Включените монитори с всичко, което се знае за тях и е избрано за тях
+    param($Cfg)
+    $hw = [PCOptColor.Live]::Hw
+    $plan = $null
+    if ($Cfg.Enabled) { $plan = [PCOptColor.Plan]::Read($script:ColorPlanFile) }
+    $out = @(); $n = 0
+    foreach ($s in $hw.Screens()) {
+        $n++
+        $e = [PCOptColor.Edid]::Read((Get-ColorEdidBytes $s.Id))
+        $name = [string]$s.Name
+        if ($s.Inner) { $name = 'Екранът на лаптопа' } elseif (-not $name) { $name = [string]$e.Name }
+        if (-not $name) { $name = ('Монитор {0}' -f $n) }
+        $sv = $Cfg.Screens[[string]$s.Id]
+        $o = @{ Id = [string]$s.Id; Dev = [string]$s.Dev; Name = $name; Inner = [bool]$s.Inner; Hdr = [bool]$s.Hdr; Main = [bool]$s.Main; X = $s.X; Y = $s.Y; W = $s.W; H = $s.H; Blur = ($s.Real -gt 0 -and $s.Real -ne $s.W)
+            Edid = $e; Values = (New-ColorValues $null); Fix = 'none'; View = 'natural'; Eye = $null; Base = $null; End = $null; Light = $null }
+        $now = $hw.GetRamp($s.Dev)
+        $o.Works = ($null -ne $now)
+        $ours = $null
+        if ($plan) { $ours = [PCOptColor.Plan]::Find($plan.Ramp, $s.Id) }
+        if ($sv) { $o.Values = $sv.Values; $o.Eye = $sv.Eye; $o.Light = $sv.Light; if ($sv.Fix) { $o.Fix = $sv.Fix }; if ($sv.View) { $o.View = $sv.View } }
+        if ($ours) {
+            $o.End = $ours
+            if ($sv -and $sv.Base) { $o.Base = [PCOptColor.Plan]::UnHex($sv.Base) }
+        } else {
+            # още нищо наше няма на този екран: каквото е заредено сега, се връща същото
+            $o.Base = [PCOptColor.Maths]::Sane($now)
+            $o.End = $now
+            if (-not $o.End) { $o.End = [PCOptColor.Plan]::Linear() }
+        }
+        if ($o.Fix -eq 'eye' -and -not $o.Eye) { $o.Fix = 'none' }
+        $out += $o
+    }
+    return $out
+}
+
+function Get-ColorFix {
+    param($Scr, [string]$Kind = '')
+    if (-not $Kind) { $Kind = [string]$Scr.Fix }
+    if ($Kind -eq 'auto') { return [PCOptColor.Maths]::Auto($Scr.Edid) }
+    $f = New-Object PCOptColor.Fix
+    if ($Kind -eq 'eye' -and $Scr.Eye) {
+        $f.G = [double[]]@($Scr.Eye.G); $f.Sh = [double]$Scr.Eye.Sh
+        $l = New-Object PCOptColor.Look; $l.Te = [double]$Scr.Eye.Te; $l.Ti = [double]$Scr.Eye.Ti
+        $f.W = [double[]]@([PCOptColor.Maths]::Gains($l) | ForEach-Object { [math]::Pow($_, 2.2) })
+        $f.M = [PCOptColor.Maths]::Gamut($Scr.Edid, 1.32)
+    }
+    return $f
+}
+
+function Get-ColorRamp {
+    param($Scr)
+    return , [PCOptColor.Maths]::Ramp((ConvertTo-ColorLook $Scr.Values), (Get-ColorFix $Scr), $Scr.Base)
+}
+
+function Get-ColorMatrix {
+    # Windows дава една матрица за всички екрани - взима се от монитора, който си настройвал последно
+    param($Data)
+    $s = @($Data.Screens | Where-Object { $_.Id -eq $Data.Main })[0]
+    if (-not $s) { $s = $Data.Screens[0] }
+    return , [PCOptColor.Maths]::Matrix([double]$s.Values.Sa, (Get-ColorFix $s).M)
+}
+
+function Test-ColorPlain {
+    param($Scr)
+    if ($Scr.Fix -ne 'none') { return $false }
+    foreach ($k in $script:ColorKeys) { if ([double]$Scr.Values[$k] -ne 0) { return $false } }
+    return $true
+}
+
+function Get-ColorSign {
+    # Подпис на избраното - за да се знае дали има незапазени промени
+    param($Data)
+    $t = [string]$Data.Main
+    if (@($Data.Screens).Count -lt 2) { $t = '' }
+    foreach ($s in $Data.Screens) {
+        $t += ('|{0}:{1}:' -f $s.Id, $s.Fix) + (($script:ColorKeys | ForEach-Object { [string][int]$s.Values[$_] }) -join ',')
+        if ($s.Fix -eq 'eye' -and $s.Eye) { $t += ':' + ((@($s.Eye.G) + @($s.Eye.Sh, $s.Eye.Te, $s.Eye.Ti) | ForEach-Object { '{0:N2}' -f [double]$_ }) -join ',') }
+    }
+    return $t
+}
+
+function Get-ColorNightLight {
+    # Включена ли е „Нощна светлина“ на Windows (тя сменя същите криви)
+    try {
+        $p = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate'
+        $b = [byte[]](Get-ItemProperty -LiteralPath $p -Name 'Data' -ErrorAction Stop).Data
+        return ($b.Length -gt 18 -and $b[18] -eq 0x15)
+    } catch { return $false }
+}
+
+function Get-ColorNotes {
+    # Какво може да пречи: казва се предварително, а не след като нещо не се получи
+    param($Screens)
+    $n = @()
+    if ([string]$env:SESSIONNAME -like 'RDP-*') { $n += 'Гледаш компютъра през отдалечена връзка - цветовете на истинския монитор не могат да се сменят оттук.' }
+    if (@($Screens | Where-Object { $_.Hdr }).Count -gt 0) { $n += 'Включен е HDR (или автоматичното управление на цветовете в Windows 11) - тогава Windows не гарантира какво ще стане с кривите. Изключи го от „Настройки -> Екран“, докато ползваш това.' }
+    if (Get-ColorNightLight) { $n += '„Нощна светлина“ на Windows е включена и сменя същото. Изключи я, докато настройваш - тук за вечер има „Топлота“ и готов вариант „Вечер“.' }
+    $names = @{ 'flux' = 'f.lux'; 'LightBulb' = 'LightBulb'; 'Iris' = 'Iris'; 'DisplayCAL-apply-profiles' = 'DisplayCAL'; 'CareUEyes' = 'CareUEyes'; 'SunsetScreen' = 'SunsetScreen' }
+    $run = @(Get-Process -Name @($names.Keys) -ErrorAction SilentlyContinue | ForEach-Object { $names[[string]$_.ProcessName] } | Where-Object { $_ } | Select-Object -Unique)
+    if ($run.Count -gt 0) { $n += ('Работи и {0} - сменя същите цветове и двете ще си пречат. Остави само едното.' -f ($run -join ', ')) }
+    if (@($Screens | Where-Object { -not $_.Works }).Count -gt 0) { $n += 'Видеокартата не дава да се чете кривата на някой от екраните - яркостта и топлотата може да не действат на него. Често помага истински драйвер за видеокартата вместо „Microsoft Basic Display“.' }
+    return $n
+}
+
+function New-ColorData {
+    $cfg = Get-ColorConfig
+    $scr = @(Get-ColorScreens $cfg)
+    $d = @{ Title = 'Цветове на монитора'; Screens = $scr; Cur = 0; Main = $cfg.Main; Mine = @($cfg.Mine); Enabled = $cfg.Enabled; Tab = 'auto'; Pic = 'scene'; Before = $false; EyeStep = 0; Msg = ''; Warn = ''; Saved = ''; Notes = @(Get-ColorNotes $scr)
+        Intro = ''; Metrics = $null; Cats = @(); Items = @() }
+    if (@($scr | Where-Object { $_.Id -eq $d.Main }).Count -eq 0 -and $scr.Count -gt 0) { $d.Main = [string](@($scr | Where-Object { $_.Main }) + $scr)[0].Id }
+    $d.Saved = Get-ColorSign $d
+    return $d
+}
+
+function Get-ColorWatchProcs {
+    try { return @(Get-CimInstance -ClassName Win32_Process -Filter "Name='powershell.exe' AND CommandLine LIKE '%ScreenColors.ps1%'" -ErrorAction Stop) } catch { return @() }
+}
+
+function Test-ColorWatchFile {
+    try { return ((Test-Path -LiteralPath $script:ColorFile) -and ((Get-Content -LiteralPath $script:ColorFile -Raw -Encoding UTF8) -eq ((Get-ColorWatchText) + [Environment]::NewLine))) } catch { return $false }
+}
+
+function Enable-ColorWatch {
+    # Програмата отзад: пуска се само ако я няма или кодът ѝ е от друга версия. Работи без администраторски права.
+    $same = ((Test-ColorWatchFile) -and (Test-HiddenTask $script:ColorTaskName))
+    if ($same -and @(Get-ColorWatchProcs).Count -gt 0) { return }
+    if (-not $same) {
+        foreach ($p in @(Get-ColorWatchProcs)) { try { Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction Stop } catch { } }
+        Set-Content -LiteralPath $script:ColorFile -Value (Get-ColorWatchText) -Encoding UTF8 -ErrorAction Stop
+        # цветовете са за този, който гледа екрана - дори PC Optimizer да е пуснат с друг администраторски акаунт
+        $user = [string](Get-ConsoleUserIfDifferent)
+        if (-not $user) { $user = ('{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME) }
+        $act = New-HiddenTaskAction ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script:ColorFile)
+        $trg = New-ScheduledTaskTrigger -AtLogOn -User $user
+        $pr = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $script:ColorTaskName -Action $act -Trigger $trg -Principal $pr -Settings $set -Description 'PC Optimizer: пази настроените цветове на монитора. Маха се от „Вид и удобство -> Цветове на монитора -> Върни стандартното“.' -Force -ErrorAction Stop | Out-Null
+    }
+    Start-HiddenTask $script:ColorTaskName
+}
+
+function Wait-ColorWatch {
+    # Тръгна ли наистина - иначе „запазено“ би било лъжа
+    param([int]$Seconds = 25)
+    for ($i = 0; $i -lt $Seconds * 4; $i++) { if ([PCOptColor.Sig]::Exists([PCOptColor.Sig]::Wake)) { return $true }; Wait-Ui 250 }
+    return $false
+}
+
+function Save-ScreenColors {
+    # Записва избраното и пуска програмата, която го пази. Връща '' или предупреждение.
+    param($Data)
+    $cfg = Get-ColorConfig
+    $old = $null
+    if ($cfg.Enabled) { $old = [PCOptColor.Plan]::Read($script:ColorPlanFile) }
+    $p = New-Object PCOptColor.Plan
+    $p.On = $true
+    $p.Matrix = Get-ColorMatrix $Data
+    # монитор, който в момента не е включен, си пази записаното
+    if ($old) {
+        foreach ($k in @($old.Ramp.Keys)) { if (@($Data.Screens | Where-Object { $_.Id -eq $k }).Count -eq 0) { $p.Ramp[$k] = $old.Ramp[$k]; if ($old.Base.ContainsKey($k)) { $p.Base[$k] = $old.Base[$k] } } }
+    }
+    foreach ($s in $Data.Screens) {
+        $hex = ''
+        if ($s.Base) { $hex = [PCOptColor.Plan]::Hex($s.Base) }
+        $cfg.Screens[$s.Id] = @{ Name = $s.Name; Values = (New-ColorValues $s.Values); Fix = $s.Fix; View = $s.View; Eye = $s.Eye; Base = $hex; Light = $s.Light }
+        if (Test-ColorPlain $s) { continue }
+        $p.Ramp[$s.Id] = Get-ColorRamp $s
+        if ($s.Base) { $p.Base[$s.Id] = $s.Base }
+    }
+    $cfg.Main = $Data.Main; $cfg.Mine = @($Data.Mine)
+    if ($p.Ramp.Count -eq 0 -and [PCOptColor.Plan]::IsUnit($p.Matrix)) { Remove-ScreenColors $Data; return '' }
+    $cfg.Enabled = $true
+    Write-TextFileAtomic -Path $script:ColorPlanFile -Text ($p.Text())
+    Save-ColorConfig $cfg
+    foreach ($s in $Data.Screens) {
+        $r = [PCOptColor.Plan]::Find($p.Ramp, $s.Id)
+        if (-not $r) { $r = $s.Base; if (-not $r) { $r = [PCOptColor.Plan]::Linear() } }
+        $s.End = $r; [PCOptColor.Live]::SetEnd($s.Dev, $r)
+    }
+    $Data.Enabled = $true; $Data.Saved = Get-ColorSign $Data
+    Remove-Item -LiteralPath $script:ColorLiveFile -Force -ErrorAction SilentlyContinue
+    Enable-ColorWatch
+    if (-not (Wait-ColorWatch)) { return 'Записано е, но малката програма, която пази цветовете, не тръгна - след рестарт може да ги няма. Често я спира антивирусна програма. Опитай пак „Запази“ или рестартирай.' }
+    return ''
+}
+
+function Remove-ScreenColors {
+    # Връща стандартното и маха всичко, което работи отзад. Остават само твоите варианти и измереното с очи.
+    param($Data)
+    $cfg = Get-ColorConfig
+    $plan = [PCOptColor.Plan]::Read($script:ColorPlanFile)
+    if ($plan) {
+        $plan.On = $false
+        Write-TextFileAtomic -Path $script:ColorPlanFile -Text ($plan.Text())
+        [void][PCOptColor.Sig]::Poke([PCOptColor.Sig]::Wake)
+        for ($i = 0; $i -lt 24 -and [PCOptColor.Sig]::Exists([PCOptColor.Sig]::Wake); $i++) { Wait-Ui 250 }
+    }
+    foreach ($p in @(Get-ColorWatchProcs)) { try { Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction Stop } catch { } }
+    Unregister-ScheduledTask -TaskName $script:ColorTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $script:ColorFile, $script:ColorPlanFile, $script:ColorLiveFile -Force -ErrorAction SilentlyContinue
+    foreach ($s in $Data.Screens) {
+        $s.Values = New-ColorValues $null; $s.Fix = 'none'; $s.View = 'natural'
+        $r = $s.Base; if (-not $r) { $r = [PCOptColor.Plan]::Linear() }
+        $s.End = $r
+        [PCOptColor.Live]::SetEnd($s.Dev, $r); [PCOptColor.Live]::Push($s.Dev, $r)
+        if ($null -ne $s.Light -and $Data.Bl) { $Data.Bl.Want[$s.Dev] = [int]$s.Light; $Data.Bl.Start[$s.Dev] = [int]$s.Light; [void]$Data.Bl.Go.Set(); $s.Light = $null }
+        $cfg.Screens[$s.Id] = @{ Name = $s.Name; Values = $s.Values; Fix = 'none'; View = 'natural'; Eye = $s.Eye; Base = ''; Light = $null }
+    }
+    [PCOptColor.Live]::PushMatrix([PCOptColor.Plan]::Unit())
+    $cfg.Enabled = $false; $cfg.Mine = @($Data.Mine)
+    Save-ColorConfig $cfg
+    $Data.Enabled = $false; $Data.Saved = Get-ColorSign $Data
+}
+
+function Start-ColorBacklight {
+    # Подсветката (истинската яркост на екрана): лаптоп - през Windows, външен монитор - по кабела. Бавно е, затова е отделно.
+    param($Data)
+    $h = [hashtable]::Synchronized(@{ Stop = $false; Want = [hashtable]::Synchronized(@{}); Cur = [hashtable]::Synchronized(@{}); Start = [hashtable]::Synchronized(@{}); Go = (New-Object System.Threading.AutoResetEvent($false)); Ready = $false
+            List = @($Data.Screens | ForEach-Object { @{ Dev = $_.Dev; Id = $_.Id; Inner = $_.Inner } }) })
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript({
+            param($H)
+            function Get-One { param($S, $Class) $n = $S.Id.Replace('#', '\'); return @(Get-CimInstance -Namespace 'root/wmi' -ClassName $Class -ErrorAction Stop | Where-Object { ([string]$_.InstanceName).ToUpperInvariant().StartsWith($n) })[0] }
+            foreach ($s in $H.List) {
+                $v = -1
+                if ($s.Inner) { try { $o = Get-One $s 'WmiMonitorBrightness'; if ($o) { $v = [int]$o.CurrentBrightness } } catch { } } else { $v = [PCOptColor.Ddc]::Get($s.Dev) }
+                if ($v -ge 0) { $H.Start[$s.Dev] = $v; $H.Cur[$s.Dev] = $v }
+            }
+            $H.Ready = $true
+            while ($true) {
+                foreach ($s in $H.List) {
+                    if (-not $H.Want.ContainsKey($s.Dev)) { continue }
+                    $v = [int]$H.Want[$s.Dev]
+                    if ($v -eq [int]$H.Cur[$s.Dev]) { continue }
+                    if ($s.Inner) { try { $o = Get-One $s 'WmiMonitorBrightnessMethods'; [void](Invoke-CimMethod -InputObject $o -MethodName 'WmiSetBrightness' -Arguments @{ Timeout = [uint32]0; Brightness = [byte]$v } -ErrorAction Stop) } catch { } } else { [void][PCOptColor.Ddc]::Set($s.Dev, $v) }
+                    $H.Cur[$s.Dev] = $v
+                }
+                if ($H.Stop) { return }
+                [void]$H.Go.WaitOne(2000)
+            }
+        }).AddArgument($h)
+    $h.PS = $ps
+    $h.Handle = $ps.BeginInvoke()
+    $Data.Bl = $h
+}
+
+function Stop-ColorBacklight {
+    # Незапазената подсветка се връща както е била
+    param($Data)
+    $h = $Data.Bl
+    if (-not $h) { return }
+    foreach ($dev in @($h.Want.Keys)) { if ($h.Start.ContainsKey($dev)) { $h.Want[$dev] = $h.Start[$dev] } }
+    $h.Stop = $true; [void]$h.Go.Set()
+    if ($h.Handle.AsyncWaitHandle.WaitOne(3000)) { try { [void]$h.PS.EndInvoke($h.Handle) } catch { }; $h.PS.Dispose() }
+}
+
+function Confirm-ColorBacklight {
+    # „Запази“ важи и за подсветката; каква е била най-напред, се помни за „Върни стандартното“
+    param($Data)
+    $h = $Data.Bl
+    if (-not $h) { return }
+    foreach ($s in $Data.Screens) {
+        $dev = $s.Dev
+        if (-not $h.Want.ContainsKey($dev) -or -not $h.Start.ContainsKey($dev)) { continue }
+        if ([int]$h.Want[$dev] -eq [int]$h.Start[$dev]) { continue }
+        if ($null -eq $s.Light) { $s.Light = [int]$h.Start[$dev] }
+        $h.Start[$dev] = [int]$h.Want[$dev]
+    }
+}
+
+function Start-ColorFlow {
+    Say ' ═══════════════ ЦВЕТОВЕ НА МОНИТОРА ═══════════════' White
+    if (-not (Initialize-ColorNative)) { Say ' Тази функция не можа да се зареди на този компютър. Подробности има в дневника.' Red; return }
+    Say ' Чета данните на мониторите (само чета)' Cyan
+    $data = New-ColorData
+    if ($data.Screens.Count -eq 0) { Say ' Не намерих включен монитор.' Yellow; return }
+    foreach ($s in $data.Screens) {
+        $t = 'мониторът не дава данни за цветовете си'
+        if ($s.Edid.Ok) { $t = ('покрива около {0:N0} % от обичайните цветове (sRGB), гама {1}, бяло около {2:N0} K' -f (100 * $s.Edid.Cover), $(if ($s.Edid.Gamma -gt 0) { '{0:N1}' -f $s.Edid.Gamma } else { 'неизвестна' }), $s.Edid.WhiteK) }
+        Say ('  {0}: {1}' -f $s.Name, $t) Green
+        Write-Log ('Цветове: {0} | {1} | {2} | вграден: {3} | HDR: {4} | крива: {5}' -f $s.Name, $s.Id, $t, $s.Inner, $s.Hdr, $s.Works)
+    }
+    $end = @{}
+    $plan = New-Object PCOptColor.Plan
+    foreach ($s in $data.Screens) { $r = [uint16[]]$s.End; $end[$s.Dev] = $r; $plan.Ramp[$s.Id] = $r; $plan.Base[$s.Id] = $r }
+    # ако програмата бъде прекъсната по средата, при следващото пускане се връща това
+    if (-not $data.Enabled) { try { Write-TextFileAtomic -Path $script:ColorLiveFile -Text ($plan.Text()) } catch { } }
+    [PCOptColor.Live]::Start($end)
+    try {
+        Start-ColorBacklight $data
+        while ($true) {
+            $ans = [string](Request-GuiCards -Mode 'color' -Data $data)
+            $data.Msg = ''; $data.Warn = ''
+            if ($ans -eq 'save') {
+                Say ' Запазвам цветовете' Cyan
+                Confirm-ColorBacklight $data
+                try {
+                    $w = [string](Save-ScreenColors $data)
+                    if ($w) { $data.Warn = $w; Say (' ' + $w) Yellow }
+                    elseif ($data.Enabled) { $data.Msg = 'Запазено - цветовете остават и след рестарт.'; Say (' ' + $data.Msg) Green }
+                    else { $data.Msg = 'Запазено - всичко е на стандартни цветове.'; Say (' ' + $data.Msg) Green }
+                    Write-Log ('Цветове: запазени | ' + (Get-ColorSign $data))
+                } catch { $data.Warn = ('Не можах да запазя: ' + $_.Exception.Message); Say (' ' + $data.Warn) Red; Write-Log $data.Warn 'ERROR' }
+                continue
+            }
+            if ($ans -eq 'off') {
+                Say ' Връщам стандартните цветове и махам всичко' Cyan
+                Remove-ScreenColors $data
+                $data.Msg = 'Цветовете са стандартни. Нищо не работи отзад.'
+                Say (' ' + $data.Msg) Green
+                Write-Log 'Цветове: върнати стандартните, програмата отзад е махната'
+                continue
+            }
+            break
+        }
+        if ((Get-ColorSign $data) -ne $data.Saved) { Say ' Незапазените промени са върнати.' DarkGray }
+        elseif ($data.Enabled) { Say ' Записаните цветове остават.' Green }
+    } finally {
+        [PCOptColor.Live]::Stop()
+        Stop-ColorBacklight $data
+        Remove-Item -LiteralPath $script:ColorLiveFile -Force -ErrorAction SilentlyContinue
+    }
+    Say ' Готово.' Green
+}
+
+function Sync-ScreenColors {
+    # При пускане на PC Optimizer: оправя прекъсната настройка и обновява програмата отзад, ако кодът ѝ е сменен
+    if ((Test-Path -LiteralPath $script:ColorLiveFile) -and (Initialize-ColorNative) -and -not [PCOptColor.Sig]::Exists([PCOptColor.Sig]::Live)) {
+        $p = [PCOptColor.Plan]::Read($script:ColorLiveFile)
+        if ($p) { foreach ($s in [PCOptColor.Live]::Hw.Screens()) { $r = [PCOptColor.Plan]::Find($p.Ramp, $s.Id); if ($r) { [void][PCOptColor.Live]::Hw.SetRamp($s.Dev, $r) } } }
+        Remove-Item -LiteralPath $script:ColorLiveFile -Force -ErrorAction SilentlyContinue
+        Write-Log 'Цветове: предишната настройка е била прекъсната - върнато е както беше'
+    }
+    if (-not (Get-ColorConfig).Enabled) { return }
+    Enable-ColorWatch
 }
 
 # ============================================================================
@@ -17283,7 +19061,7 @@ function Set-GuiThemeChoice {
     param([string]$Choice)
     $g = $script:Gui
     if ($g.ThemePop) { $g.ThemePop.IsOpen = $false }
-    try { Write-TextFileAtomic -Path $script:UiFile -Text (ConvertTo-Json -InputObject ([pscustomobject]@{ Theme = $Choice }) -Compress) }
+    try { Set-GuiPref 'Theme' $Choice }
     catch { [void](Show-GuiMessage -Text ('Изборът не можа да се запише: ' + $_.Exception.Message) -Icon 'Warning'); return }
     if ((Test-GuiDark $Choice) -eq [bool]$g.Palette.Dark) { $g.ThemeLater = $false; Update-GuiThemeButton; return }
     if ($g.Handle -or $g.Busy) {
@@ -17565,6 +19343,7 @@ $script:GuiActions = @(
     @{ Section = 'speed'; Name = 'onedriveedge'; Icon = 0xE753; Title = 'OneDrive и Edge'; Note = 'pick'; Keys = 'edge onedrive облак реклами браузър microsoft премахни copilot'; Desc = 'Пълно премахване на OneDrive и Edge без реклами, пазаруване и Copilot.' }
     @{ Section = 'speed'; Name = 'undo'; Icon = 0xE7A7; Title = 'История и връщане'; Note = 'pick'; Keys = 'върни отмени откажи назад undo възстанови промени'; Desc = 'Върни поотделно каквото си променил с „Махни излишното“ и „Настройки за бързина“.' }
     @{ Section = 'look'; Name = 'customize'; Icon = 0xE771; Title = 'Персонализиране'; Note = 'live'; Keys = 'лента задачи explorer изглед икони десен бутон разширения игри game mode менюто старт start'; Desc = 'Лента на задачите, Explorer, работен плот, тъмен режим и игри - с превключватели.' }
+    @{ Section = 'look'; Name = 'colors'; Icon = 0xE790; Title = 'Цветове на монитора'; Pill = 'ново'; Note = 'live'; Keys = 'цвят цветове монитор екран дисплей калибриране калибрация калибрирай яркост контраст гама наситеност топлота бледо избеляло синьо жълто розово лаптоп настройка color calibration gamma icc vibrance saturation'; Desc = 'Поправя лошите цветове: автоматично, с готови варианти или ръчно, докато гледаш.' }
     @{ Section = 'look'; Name = 'darkmode'; Icon = 0xE708; Title = 'Тъмен и светъл режим'; Note = 'live'; Keys = 'тъмно светло черно бяло тема dark light вечер нощ цвят chrome'; Desc = 'Поотделно за папките, лентата, всеки браузър и програмите - тъмно, светло или както Windows. Може и автоматично вечер.' }
     @{ Section = 'look'; Name = 'overlays'; Icon = 0xE9D9; Title = 'Броячи на екрана (FPS, CPU, GPU)'; Note = 'live'; Keys = 'fps фпс брояч цифри екран nvidia нвидиа amd msi afterburner rivatuner rtss game bar overlay кадри температура горе вдясно'; Desc = 'Махни или върни броячите на NVIDIA, AMD, RivaTuner и Game Bar - или сложи брояч, който се вижда само на работния плот.' }
     @{ Section = 'look'; Name = 'shortcuts'; Icon = 0xE71B; Title = 'Преки пътища на работния плот'; Note = 'pick'; Keys = 'икона икони десктоп desktop shortcut пряк път'; Desc = 'Всички инсталирани програми на едно място - избери кои да имат икона на работния плот.' }
@@ -17581,7 +19360,7 @@ $script:GuiActions = @(
     @{ Section = 'care'; Name = 'tasks'; Icon = 0xE787; Title = 'Планирани задачи'; Note = 'pick'; Keys = 'график задача scheduler автоматично scheduled'; Desc = 'Какво пуска Windows по график - пусни, спри, изключи.' }
     @{ Section = 'win11'; Name = 'win11'; Icon = 0xE770; Title = 'Надстройване до Windows 11'; Note = 'ask'; Keys = 'надстройка ъпгрейд upgrade eleven tpm нова windows'; Desc = 'Без загуба на файлове и програми - и на неподдържан хардуер.' }
     @{ Section = 'help'; Name = 'selftest'; Icon = 0xE9D9; Title = 'Самопроверка'; Note = 'safe'; Keys = 'тест грешка бъг проблем проверка'; Desc = 'Проверява дали програмата работи правилно, без да променя нищо.' }
-    @{ Section = 'help'; Name = 'savelog'; Icon = 0xE74E; Title = 'Файл за помощ'; Pill = 'ново'; Note = 'copy'; Keys = 'лог log забива блокира замръзва грешка бъг изпрати помощ диагностика zip проблем'; Desc = 'Събира логовете в един файл на работния плот, за да се види какво се е объркало.' }
+    @{ Section = 'help'; Name = 'savelog'; Icon = 0xE74E; Title = 'Файл за помощ'; Note = 'copy'; Keys = 'лог log забива блокира замръзва грешка бъг изпрати помощ диагностика zip проблем'; Desc = 'Събира логовете в един файл на работния плот, за да се види какво се е объркало.' }
     @{ Section = 'help'; Name = 'report'; Icon = 0xE8A5; Title = 'Последният отчет'; Note = 'open'; Keys = 'отчет резултат html'; Desc = 'Отваря последния отчет от проверката на драйверите.' }
     @{ Section = 'help'; Name = 'files'; Icon = 0xE838; Title = 'Отчети и логове'; Note = 'open'; Keys = 'лог log дневник папка отчет'; Desc = 'Папката с всички отчети и дневника на програмата.' }
 )
@@ -17609,7 +19388,7 @@ $script:GuiGoals = @(
     @{ Title = 'Искам да махна програма'; Icon = 0xE738; Go = 'uninstall'; Desc = 'Всички програми с размер и кога си ги ползвал.' }
     @{ Title = 'Кой ме гледа и слуша?'; Icon = 0xE890; Go = 'privacy'; Desc = 'Кой е ползвал камерата, микрофона и местоположението.' }
     @{ Title = 'Програмите ми са стари'; Icon = 0xE777; Go = 'updates'; Desc = 'Новите версии на едно място - избираш кои.' }
-    @{ Title = 'Нова или чиста Windows'; Icon = 0xE896; Go = '@newwin'; Desc = 'Какво да запазиш преди и какво да сложиш след това.' }
+    @{ Title = 'Цветовете на екрана са лоши'; Icon = 0xE790; Go = 'colors'; Desc = 'Избелели, синкави или тъмни - поправи ги, докато гледаш.' }
     @{ Title = 'Пречат ми цифри на екрана'; Icon = 0xE9D9; Go = 'overlays'; Desc = 'Махни броячите за FPS, GPU и CPU или ги върни.' }
     @{ Title = 'Искам тъмен режим'; Icon = 0xE708; Go = 'darkmode'; Desc = 'За Windows, браузърите и програмите поотделно.' }
 )
@@ -17986,6 +19765,87 @@ $script:GuiXaml = @'
         </Setter.Value>
       </Setter>
     </Style>
+    <Style x:Key="Pick" TargetType="Button">
+      <Setter Property="Foreground" Value="{TEXT}"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{CARD}" BorderBrush="{LINE}" BorderThickness="2" CornerRadius="13" Padding="12,10,12,11">
+              <ContentPresenter VerticalAlignment="Top"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{ACCENT}"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="PickOn" TargetType="Button">
+      <Setter Property="Foreground" Value="{TEXT}"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="b" Background="{ACCENTSOFT}" BorderBrush="{ACCENT}" BorderThickness="2" CornerRadius="13" Padding="12,10,12,11">
+              <ContentPresenter VerticalAlignment="Top"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="{ACCENT}"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SlideSide" TargetType="RepeatButton">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="SlideThumb" TargetType="Thumb">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Thumb">
+            <Grid Width="22" Height="22">
+              <Ellipse Fill="{CARD}" Stroke="{ACCENT}" StrokeThickness="2"/>
+              <Ellipse x:Name="dot" Width="10" Height="10" Fill="{ACCENT}"/>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="dot" Property="Width" Value="14"/><Setter TargetName="dot" Property="Height" Value="14"/></Trigger>
+              <Trigger Property="IsDragging" Value="True"><Setter TargetName="dot" Property="Width" Value="14"/><Setter TargetName="dot" Property="Height" Value="14"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Slide" TargetType="Slider">
+      <Setter Property="Minimum" Value="-100"/>
+      <Setter Property="Maximum" Value="100"/>
+      <Setter Property="SmallChange" Value="1"/>
+      <Setter Property="LargeChange" Value="10"/>
+      <Setter Property="IsMoveToPointEnabled" Value="True"/>
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Slider">
+            <Grid Background="Transparent">
+              <Border Height="9" CornerRadius="4.5" Margin="1,0" Background="{TemplateBinding Background}" BorderBrush="{MUTED}" BorderThickness="0.8" VerticalAlignment="Center"/>
+              <Track x:Name="PART_Track">
+                <Track.DecreaseRepeatButton><RepeatButton Command="Slider.DecreaseLarge" Style="{StaticResource SlideSide}"/></Track.DecreaseRepeatButton>
+                <Track.Thumb><Thumb Style="{StaticResource SlideThumb}"/></Track.Thumb>
+                <Track.IncreaseRepeatButton><RepeatButton Command="Slider.IncreaseLarge" Style="{StaticResource SlideSide}"/></Track.IncreaseRepeatButton>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
     <Style x:Key="Check" TargetType="CheckBox">
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
@@ -18105,8 +19965,8 @@ $script:GuiXaml = @'
         <RowDefinition Height="*"/>
         <RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
-      <DockPanel Grid.Row="0" Margin="30,24,26,12">
-        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="16,0,0,0">
+      <DockPanel x:Name="HeadBar" Grid.Row="0" Margin="30,24,26,12">
+        <StackPanel x:Name="HeadRight" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="16,0,0,0">
           <Button x:Name="ReportButton" Style="{StaticResource Secondary}" Content="Отвори отчета" Visibility="Collapsed"/>
           <Button x:Name="ActivityButton" Style="{StaticResource Secondary}" Content="Към задачата" Visibility="Collapsed"/>
           <Button x:Name="CloseTaskButton" Style="{StaticResource Secondary}" Visibility="Collapsed" ToolTip="Затваря отворената задача - без да трябва да се връщаш в нея">
@@ -18221,7 +20081,7 @@ $script:GuiXaml = @'
           <RowDefinition Height="Auto"/>
           <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-        <DockPanel Grid.Row="0" Margin="0,0,4,8">
+        <DockPanel x:Name="SelTop" Grid.Row="0" Margin="0,0,4,6">
           <Grid x:Name="SelSearchBox" DockPanel.Dock="Right" Width="230" VerticalAlignment="Top" Margin="12,0,0,0">
             <TextBox x:Name="SelSearch" Style="{StaticResource Input}" Padding="30,8,8,8" FontSize="13.5" VerticalContentAlignment="Center"/>
             <TextBlock Text="&#xE721;" FontFamily="{StaticResource Ico}" FontSize="13" Foreground="{MUTED}" Margin="12,1,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
@@ -18230,15 +20090,22 @@ $script:GuiXaml = @'
           <WrapPanel x:Name="SelTabs" VerticalAlignment="Center"/>
         </DockPanel>
         <ScrollViewer x:Name="SelScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="-16,0,-14,0">
-          <StackPanel Margin="16,8,22,12">
+          <StackPanel x:Name="SelBody" Margin="16,8,22,12">
             <Border x:Name="SelStrip" Background="{CARD}" BorderBrush="{LINE}" BorderThickness="1" CornerRadius="16" Padding="22,13,8,14" Margin="0,0,0,12">
               <UniformGrid x:Name="SelMetrics" Rows="1"/>
             </Border>
-            <TextBlock x:Name="SelIntro" TextWrapping="Wrap" Foreground="{MUTED}" FontSize="13.5" LineHeight="20" Margin="2,0,0,10" MaxWidth="920" HorizontalAlignment="Left"/>
-            <WrapPanel Margin="2,0,0,2">
+            <DockPanel>
+              <TextBlock x:Name="SelIntroMore" DockPanel.Dock="Right" Text="Повече" FontSize="13" FontWeight="SemiBold" Foreground="{ACCENT}" Cursor="Hand" Margin="14,1,2,0" VerticalAlignment="Top" Visibility="Collapsed" ToolTip="Показва или скрива целия увод и числата"/>
+              <TextBlock x:Name="SelIntro" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Foreground="{MUTED}" FontSize="13.5" LineHeight="20" Margin="2,0,0,10" MaxWidth="920" HorizontalAlignment="Left"/>
+            </DockPanel>
+            <DockPanel Margin="2,0,0,2">
+            <TextBlock x:Name="SelMini" DockPanel.Dock="Right" FontSize="12.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" Cursor="Hand" Margin="12,0,2,0" VerticalAlignment="Center" Visibility="Collapsed" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+            <WrapPanel>
               <CheckBox x:Name="SelOnlyRec" Style="{StaticResource Filter}" Content="Само препоръчаните" Margin="0,0,22,0"/>
-              <CheckBox x:Name="SelHideUsed" Style="{StaticResource Filter}" Content="Скрий нещата, които ползвам"/>
+              <CheckBox x:Name="SelHideUsed" Style="{StaticResource Filter}" Content="Скрий нещата, които ползвам" Margin="0,0,22,0"/>
+              <CheckBox x:Name="SelDense" Style="{StaticResource Filter}" Content="Кратък списък" ToolTip="По един ред за всяко нещо - виждат се повече наведнъж. „още“ отваря цялата карта."/>
             </WrapPanel>
+            </DockPanel>
             <StackPanel x:Name="SelList"/>
           </StackPanel>
         </ScrollViewer>
@@ -18250,7 +20117,7 @@ $script:GuiXaml = @'
             </ScrollViewer>
           </DockPanel>
         </Border>
-        <Border Grid.Row="3" CornerRadius="16" Padding="22,13,16,13" Margin="0,8,4,16">
+        <Border x:Name="SelBar" Grid.Row="3" CornerRadius="16" Padding="22,13,16,13" Margin="0,8,4,16">
           <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="{HERO1}" Offset="0"/><GradientStop Color="{HERO2}" Offset="1"/></LinearGradientBrush></Border.Background>
           <Grid x:Name="SelBarGrid">
             <Grid.ColumnDefinitions>
@@ -18262,139 +20129,181 @@ $script:GuiXaml = @'
               <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
-              <TextBlock x:Name="SelCount" FontWeight="SemiBold" FontSize="15" Foreground="{ONINK}" TextWrapping="Wrap"/>
-              <TextBlock x:Name="SelNote" Foreground="{ONMUTED}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0"/>
+              <WrapPanel>
+                <TextBlock x:Name="SelCount" FontWeight="SemiBold" FontSize="15" Foreground="{ONINK}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                <Button x:Name="SelPickedBtn" Style="{StaticResource Ghost}" Content="Виж кои" FontSize="12.5" Padding="10,2,10,3" Margin="0" Visibility="Collapsed" ToolTip="Показва избраните с бутон за отказ на всяко"/>
+              </WrapPanel>
+              <TextBlock x:Name="SelNote" Foreground="{ONMUTED}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
             </StackPanel>
             <StackPanel x:Name="SelBarButtons" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"/>
           </Grid>
         </Border>
       </Grid>
       <Grid x:Name="LogView" Grid.Row="1" Margin="30,2,22,16" Visibility="Collapsed">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
-          <RowDefinition Height="Auto"/>
           <RowDefinition Height="Auto"/>
           <RowDefinition Height="Auto"/>
           <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
-        <Border x:Name="ActHero" Grid.Row="0" CornerRadius="20" Padding="26,20,26,18" Margin="0,4,4,12">
+        <ScrollViewer x:Name="ActSide" Grid.Row="0" Grid.ColumnSpan="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="-16,-4,-14,0">
+        <StackPanel x:Name="ActSideBody" Margin="16,8,18,0">
+        <Border x:Name="ActHero" CornerRadius="18" Padding="18,14,18,14" Margin="0,0,0,10">
           <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="{HERO1}" Offset="0"/><GradientStop Color="{HERO2}" Offset="1"/></LinearGradientBrush></Border.Background>
           <Grid>
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="Auto"/>
               <ColumnDefinition Width="*"/>
               <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
               <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
-            <Grid Grid.Column="0" Width="84" Height="84" Margin="0,0,22,0" VerticalAlignment="Center">
+            <Viewbox x:Name="ActIconBox" Width="58" Height="58" Margin="0,0,16,0" HorizontalAlignment="Left" VerticalAlignment="Center">
+            <Grid Width="84" Height="84">
               <Grid x:Name="ActSpin">
                 <Ellipse Stroke="#24FFFFFF" StrokeThickness="9" StrokeDashArray="0.28 0.3745"/>
                 <Path x:Name="ActSpinArc" Stroke="{LIME}" StrokeThickness="9" StrokeDashArray="0.28 0.3745">
                   <Path.RenderTransform><RotateTransform Angle="0" CenterX="42" CenterY="42"/></Path.RenderTransform>
                 </Path>
-                <TextBlock x:Name="ActPct" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="20" FontFamily="{StaticResource Num}" Foreground="{ONINK}"/>
+                <TextBlock x:Name="ActPct" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="21" FontFamily="{StaticResource Num}" Foreground="{ONINK}"/>
               </Grid>
               <Border x:Name="ActDone" CornerRadius="38" Margin="4" Visibility="Collapsed">
                 <TextBlock x:Name="ActDoneIcon" FontFamily="{StaticResource Ico}" FontSize="32" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
               </Border>
             </Grid>
-            <StackPanel Grid.Column="1" VerticalAlignment="Center">
-              <TextBlock x:Name="ActPhase" FontSize="13" Foreground="{LIME}" TextTrimming="CharacterEllipsis"/>
-              <TextBlock x:Name="ActStep" FontSize="22" FontWeight="SemiBold" Foreground="{ONINK}" TextWrapping="Wrap" Margin="0,2,0,0" FontFamily="{StaticResource Head}"/>
-              <TextBlock x:Name="ActDetail" FontSize="13.5" Foreground="{ONMUTED}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/>
+            </Viewbox>
+            <StackPanel x:Name="ActWords" Grid.Column="1" VerticalAlignment="Center">
+              <TextBlock x:Name="ActPhase" FontSize="12.5" Foreground="{LIME}" TextTrimming="CharacterEllipsis"/>
+              <TextBlock x:Name="ActStep" FontSize="18" FontWeight="SemiBold" Foreground="{ONINK}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Margin="0,1,0,0" FontFamily="{StaticResource Head}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+              <TextBlock x:Name="ActDetail" FontSize="13" Foreground="{ONMUTED}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
             </StackPanel>
-            <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="16,0,0,0">
-              <TextBlock x:Name="ActTime" Text="0:00" FontSize="38" Foreground="{ONINK}" HorizontalAlignment="Right" FontFamily="{StaticResource Num}"/>
-              <TextBlock x:Name="ActCounter" FontSize="12.5" Foreground="{ONMUTED}" HorizontalAlignment="Right"/>
+            <StackPanel x:Name="ActCounts" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+              <TextBlock Text="&#xE73E;" FontFamily="{StaticResource Ico}" FontSize="12" Foreground="{INKOK}" VerticalAlignment="Center" ToolTip="Успешни"/>
+              <TextBlock x:Name="ActOk" Text="0" Margin="6,0,0,0" FontSize="15" FontFamily="{StaticResource Num}" Foreground="{ONINK}" VerticalAlignment="Center" ToolTip="Успешни"/>
+              <TextBlock Text="&#xE7BA;" FontFamily="{StaticResource Ico}" FontSize="12" Foreground="{INKWARN}" VerticalAlignment="Center" Margin="16,0,0,0" ToolTip="Предупреждения"/>
+              <TextBlock x:Name="ActWarn" Text="0" Margin="6,0,0,0" FontSize="15" FontFamily="{StaticResource Num}" Foreground="{ONINK}" VerticalAlignment="Center" ToolTip="Предупреждения"/>
+              <TextBlock Text="&#xE783;" FontFamily="{StaticResource Ico}" FontSize="13" Foreground="{INKERR}" VerticalAlignment="Center" Margin="16,0,0,0" ToolTip="Грешки"/>
+              <TextBlock x:Name="ActErr" Text="0" Margin="6,0,0,0" FontSize="15" FontFamily="{StaticResource Num}" Foreground="{ONINK}" VerticalAlignment="Center" ToolTip="Грешки"/>
             </StackPanel>
-            <Grid Grid.Row="1" Grid.ColumnSpan="3" Margin="0,16,0,0">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-              </Grid.ColumnDefinitions>
-              <ProgressBar x:Name="ActBar" Style="{StaticResource Bar}" Maximum="100" Background="#24FFFFFF" Foreground="{LIME}" VerticalAlignment="Center" Visibility="Hidden"/>
-              <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="14,0,0,0">
-                <TextBlock Text="&#xE73E;" FontFamily="{StaticResource Ico}" FontSize="12" Foreground="{INKOK}" VerticalAlignment="Center" ToolTip="Успешни"/>
-                <TextBlock x:Name="ActOk" Text="0" Margin="6,0,0,0" FontSize="15" FontFamily="{StaticResource Num}" Foreground="{ONINK}" VerticalAlignment="Center" ToolTip="Успешни"/>
-                <TextBlock Text="&#xE7BA;" FontFamily="{StaticResource Ico}" FontSize="12" Foreground="{INKWARN}" VerticalAlignment="Center" Margin="18,0,0,0" ToolTip="Предупреждения"/>
-                <TextBlock x:Name="ActWarn" Text="0" Margin="6,0,0,0" FontSize="15" FontFamily="{StaticResource Num}" Foreground="{ONINK}" VerticalAlignment="Center" ToolTip="Предупреждения"/>
-                <TextBlock Text="&#xE783;" FontFamily="{StaticResource Ico}" FontSize="13" Foreground="{INKERR}" VerticalAlignment="Center" Margin="18,0,0,0" ToolTip="Грешки"/>
-                <TextBlock x:Name="ActErr" Text="0" Margin="6,0,0,0" FontSize="15" FontFamily="{StaticResource Num}" Foreground="{ONINK}" VerticalAlignment="Center" ToolTip="Грешки"/>
-              </StackPanel>
-            </Grid>
+            <StackPanel x:Name="ActClock" Grid.Column="3" VerticalAlignment="Center" Margin="20,0,0,0">
+              <TextBlock x:Name="ActTime" Text="0:00" FontSize="28" Foreground="{ONINK}" HorizontalAlignment="Right" FontFamily="{StaticResource Num}"/>
+              <TextBlock x:Name="ActCounter" FontSize="12" Foreground="{ONMUTED}" HorizontalAlignment="Right"/>
+            </StackPanel>
+            <ProgressBar x:Name="ActBar" Grid.Row="1" Grid.ColumnSpan="4" Margin="0,12,0,0" Style="{StaticResource Bar}" Maximum="100" Background="#24FFFFFF" Foreground="{LIME}" Visibility="Collapsed"/>
           </Grid>
         </Border>
-        <Border x:Name="ActLive" Grid.Row="1" Visibility="Collapsed" CornerRadius="16" Background="{CARD}" BorderBrush="{LINE}" BorderThickness="1" Padding="20,13,18,14" Margin="0,0,4,12">
+        <Border x:Name="ActLive" Visibility="Collapsed" CornerRadius="16" Background="{CARD}" BorderBrush="{LINE}" BorderThickness="1" Padding="16,11,16,12" Margin="0,0,0,10">
           <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
               <RowDefinition Height="Auto"/>
               <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
-            <DockPanel Grid.Row="0">
-              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                <Button x:Name="ActTaskMgr" Style="{StaticResource Mini}" Content="Диспечер на задачите" Visibility="Collapsed" Margin="8,0,0,0"/>
-                <Button x:Name="ActKill" Style="{StaticResource Mini}" Content="Спри процеса" Visibility="Collapsed" Margin="8,0,0,0"/>
-                <Button x:Name="ActSkip" Style="{StaticResource Mini}" Content="Пропусни тази" Visibility="Collapsed" Margin="8,0,0,0" ToolTip="Спира само този инсталатор и продължава със следващата програма"/>
-                <Button x:Name="ActSaveLog" Style="{StaticResource Mini}" Content="Запази лог" Margin="8,0,0,0" ToolTip="Събира логовете в един файл на работния плот. Работи и докато върви задача."/>
-              </StackPanel>
-              <Ellipse x:Name="ActPulse" Width="10" Height="10" Fill="{OK}" VerticalAlignment="Center" Margin="0,0,11,0"/>
-              <StackPanel VerticalAlignment="Center">
-                <TextBlock x:Name="ActState" Text="Какво става в момента" FontSize="14.5" FontWeight="SemiBold"/>
+            <DockPanel VerticalAlignment="Center">
+              <Ellipse x:Name="ActPulse" DockPanel.Dock="Left" Width="10" Height="10" Fill="{OK}" VerticalAlignment="Top" Margin="0,5,11,0"/>
+              <StackPanel>
+                <TextBlock x:Name="ActState" Text="Какво става в момента" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap"/>
                 <TextBlock x:Name="ActStateSub" FontSize="12.5" Foreground="{MUTED}" TextWrapping="Wrap" Margin="0,1,0,0"/>
+                <TextBlock x:Name="ActMini" FontSize="12.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0" Visibility="Collapsed"/>
               </StackPanel>
             </DockPanel>
-            <UniformGrid x:Name="ActMetrics" Grid.Row="1" Columns="5" Rows="1" Margin="0,12,0,0">
-              <StackPanel Margin="0,0,14,0">
-                <TextBlock Text="Процес" FontSize="12" Foreground="{MUTED}"/>
-                <TextBlock x:Name="ActVProc" Text="-" FontSize="19" FontFamily="{StaticResource Num}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
-                <TextBlock x:Name="ActSProc" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
-              </StackPanel>
-              <StackPanel Margin="0,0,14,0">
-                <TextBlock Text="Процесор" FontSize="12" Foreground="{MUTED}"/>
-                <TextBlock x:Name="ActVCpu" Text="-" FontSize="19" FontFamily="{StaticResource Num}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
-                <TextBlock x:Name="ActSCpu" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
-              </StackPanel>
-              <StackPanel Margin="0,0,14,0">
-                <TextBlock Text="Памет" FontSize="12" Foreground="{MUTED}"/>
-                <TextBlock x:Name="ActVRam" Text="-" FontSize="19" FontFamily="{StaticResource Num}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
-                <TextBlock x:Name="ActSRam" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
-              </StackPanel>
-              <StackPanel Margin="0,0,14,0">
-                <TextBlock Text="Диск (четене + запис)" FontSize="12" Foreground="{MUTED}" TextTrimming="CharacterEllipsis"/>
-                <TextBlock x:Name="ActVDisk" Text="-" FontSize="19" FontFamily="{StaticResource Num}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
-                <TextBlock x:Name="ActSDisk" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
-              </StackPanel>
-              <StackPanel Margin="0,0,14,0">
-                <TextBlock Text="Интернет" FontSize="12" Foreground="{MUTED}"/>
-                <TextBlock x:Name="ActVNet" Text="-" FontSize="19" FontFamily="{StaticResource Num}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
-                <TextBlock x:Name="ActSNet" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
-              </StackPanel>
+            <WrapPanel x:Name="ActBtns" Grid.Column="1" VerticalAlignment="Center" Margin="14,0,-8,-6">
+              <Button x:Name="ActTaskMgr" Style="{StaticResource Mini}" Content="Диспечер на задачите" Visibility="Collapsed" Margin="0,0,8,6"/>
+              <Button x:Name="ActKill" Style="{StaticResource Mini}" Content="Спри процеса" Visibility="Collapsed" Margin="0,0,8,6"/>
+              <Button x:Name="ActSkip" Style="{StaticResource Mini}" Content="Пропусни тази" Visibility="Collapsed" Margin="0,0,8,6" ToolTip="Спира само този инсталатор и продължава със следващата програма"/>
+              <Button x:Name="ActSaveLog" Style="{StaticResource Mini}" Content="Запази лог" Margin="0,0,8,6" ToolTip="Събира логовете в един файл на работния плот. Работи и докато върви задача."/>
+              <Button x:Name="ActMoreBtn" Style="{StaticResource Mini}" Content="Подробности" Visibility="Collapsed" Margin="0,0,8,6" ToolTip="Показва или скрива всички числа за процеса"/>
+            </WrapPanel>
+            <UniformGrid x:Name="ActMetrics" Grid.Row="2" Grid.ColumnSpan="2" Columns="1" Margin="0,6,-18,0">
+              <Grid Margin="0,4,18,4">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <TextBlock Text="Процес" FontSize="12.5" VerticalAlignment="Bottom" Margin="0,0,10,1"/>
+                <TextBlock x:Name="ActVProc" Grid.Column="1" Text="-" FontSize="16" FontFamily="{StaticResource Num}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, ElementName=ActSProc}"/>
+                <TextBlock x:Name="ActSProc" Grid.Row="1" Grid.ColumnSpan="2" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+              </Grid>
+              <Grid Margin="0,4,18,4">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <TextBlock Text="Процесор" FontSize="12.5" VerticalAlignment="Bottom" Margin="0,0,10,1"/>
+                <TextBlock x:Name="ActVCpu" Grid.Column="1" Text="-" FontSize="16" FontFamily="{StaticResource Num}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, ElementName=ActSCpu}"/>
+                <TextBlock x:Name="ActSCpu" Grid.Row="1" Grid.ColumnSpan="2" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+              </Grid>
+              <Grid Margin="0,4,18,4">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <TextBlock Text="Памет" FontSize="12.5" VerticalAlignment="Bottom" Margin="0,0,10,1"/>
+                <TextBlock x:Name="ActVRam" Grid.Column="1" Text="-" FontSize="16" FontFamily="{StaticResource Num}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, ElementName=ActSRam}"/>
+                <TextBlock x:Name="ActSRam" Grid.Row="1" Grid.ColumnSpan="2" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+              </Grid>
+              <Grid Margin="0,4,18,4">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <TextBlock Text="Диск (четене + запис)" FontSize="12.5" VerticalAlignment="Bottom" Margin="0,0,10,1"/>
+                <TextBlock x:Name="ActVDisk" Grid.Column="1" Text="-" FontSize="16" FontFamily="{StaticResource Num}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, ElementName=ActSDisk}"/>
+                <TextBlock x:Name="ActSDisk" Grid.Row="1" Grid.ColumnSpan="2" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+              </Grid>
+              <Grid Margin="0,4,18,4">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <TextBlock Text="Интернет" FontSize="12.5" VerticalAlignment="Bottom" Margin="0,0,10,1"/>
+                <TextBlock x:Name="ActVNet" Grid.Column="1" Text="-" FontSize="16" FontFamily="{StaticResource Num}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, ElementName=ActSNet}"/>
+                <TextBlock x:Name="ActSNet" Grid.Row="1" Grid.ColumnSpan="2" FontSize="11.5" Foreground="{MUTED}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+              </Grid>
             </UniformGrid>
-            <Grid x:Name="ActMore" Grid.Row="2" Margin="0,10,0,0">
-              <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-              </Grid.RowDefinitions>
-              <Border x:Name="ActSparkBox" Grid.Row="0" Height="36" Background="{BG}" CornerRadius="9" ClipToBounds="True" ToolTip="Последните 90 секунди: процесор (тюркоазено) и диск + интернет (оранжево)">
+            <StackPanel x:Name="ActMore" Grid.Row="3" Grid.ColumnSpan="2" Margin="0,6,0,0">
+              <Border x:Name="ActSparkBox" Height="36" Margin="0,3,0,0" Background="{BG}" CornerRadius="9" ClipToBounds="True" ToolTip="Последните 90 секунди: процесор (тюркоазено) и диск + интернет (оранжево)">
                 <Canvas x:Name="ActSpark" Margin="0,3,0,3"/>
               </Border>
-              <TextBlock x:Name="ActProcs" Grid.Row="1" FontSize="12.5" Foreground="{MUTED}" TextWrapping="Wrap" Margin="0,8,0,0"/>
-              <TextBlock x:Name="ActLogTail" Grid.Row="2" FontSize="11.5" Foreground="{MUTED}" FontFamily="Cascadia Mono, Consolas" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" Visibility="Collapsed"/>
-            </Grid>
+              <TextBlock x:Name="ActProcs" FontSize="12" Foreground="{MUTED}" TextWrapping="Wrap" Margin="0,7,0,0"/>
+              <TextBlock x:Name="ActLogTail" FontSize="11.5" Foreground="{MUTED}" FontFamily="Cascadia Mono, Consolas" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" Visibility="Collapsed"/>
+            </StackPanel>
           </Grid>
         </Border>
-        <StackPanel Grid.Row="2" Orientation="Horizontal">
-          <Button x:Name="ActTabFlow" Style="{StaticResource ChipOn}" Content="Стъпки"/>
-          <Button x:Name="ActTabLog" Style="{StaticResource Chip}" Content="Подробен лог"/>
         </StackPanel>
-        <ScrollViewer x:Name="ActScroll" Grid.Row="3" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="-16,0,-14,0">
+        </ScrollViewer>
+        <Grid x:Name="ActTabs" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,4,4,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <StackPanel Orientation="Horizontal">
+            <Button x:Name="ActTabFlow" Style="{StaticResource ChipOn}" Content="Стъпки"/>
+            <Button x:Name="ActTabLog" Style="{StaticResource Chip}" Content="Подробен лог"/>
+          </StackPanel>
+          <DockPanel x:Name="ActTop" Grid.Column="1" VerticalAlignment="Center" Margin="12,0,12,6" Visibility="Collapsed">
+            <Ellipse DockPanel.Dock="Left" Width="9" Height="9" Fill="{Binding Fill, ElementName=ActPulse}" VerticalAlignment="Center" Margin="0,1,9,0"/>
+            <TextBlock DockPanel.Dock="Left" Text="{Binding Text, ElementName=ActTime}" FontFamily="{StaticResource Num}" FontSize="15" VerticalAlignment="Center" Margin="0,0,10,0"/>
+            <TextBlock Text="{Binding Text, ElementName=ActStep}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+          </DockPanel>
+          <StackPanel Grid.Column="2" Orientation="Horizontal">
+            <Button x:Name="ActCopy" Style="{StaticResource Chip}" Content="Копирай" Visibility="Collapsed" ToolTip="Копира маркираното. Ако нищо не е маркирано - целия лог."/>
+            <Button x:Name="ActWideBtn" Style="{StaticResource Chip}" Margin="0,0,0,6" ToolTip="Скрива или показва данните за процеса, за да има още повече място тук">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock x:Name="ActWideIcon" Text="&#xE740;" FontFamily="{StaticResource Ico}" FontSize="12" VerticalAlignment="Center" Margin="0,1,8,0"/>
+                <TextBlock x:Name="ActWideText" Text="Разшири"/>
+              </StackPanel>
+            </Button>
+          </StackPanel>
+        </Grid>
+        <ScrollViewer x:Name="ActScroll" Grid.Row="2" Grid.ColumnSpan="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="-16,0,-14,0">
           <StackPanel x:Name="ActList" Margin="16,8,22,10"/>
         </ScrollViewer>
-        <Border x:Name="LogHost" Grid.Row="3" Background="{CARD}" CornerRadius="16" BorderBrush="{LINE}" BorderThickness="1" Margin="0,8,4,0" Visibility="Collapsed">
+        <Border x:Name="LogHost" Grid.Row="2" Grid.ColumnSpan="2" Background="{CARD}" CornerRadius="16" BorderBrush="{LINE}" BorderThickness="1" Margin="0,4,4,0" Visibility="Collapsed">
           <RichTextBox x:Name="LogBox" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{TEXT}" Padding="16,14"
                        FontFamily="Cascadia Mono, Consolas" FontSize="13" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"/>
         </Border>
@@ -18693,6 +20602,7 @@ function Invoke-GuiAction {
             'compare' { Start-CompareFlow }
             'nettest' { Start-NetTestFlow }
             'gamemode' { Start-GameModeFlow }
+            'colors' { Start-ColorFlow }
             'privacy' { Start-PrivacyFlow }
             'onedriveedge' { Start-OneDriveEdgeFlow }
         }
@@ -18918,10 +20828,347 @@ function Reset-GuiActivity {
     $g.ActDetail.Text = 'Подготовка на проверката'
     $g.ActTime.Text = '0:00'
     $g.ActCounter.Text = 'изминало време'
-    $g.ActBar.Value = 0; $g.ActBar.Visibility = 'Hidden'
+    $g.ActBar.Value = 0; $g.ActBar.Visibility = 'Collapsed'
     $g.ActOk.Text = '0'; $g.ActWarn.Text = '0'; $g.ActErr.Text = '0'
     Set-GuiActTab 'flow'
     try { Reset-GuiLive } catch { $g.ActLive.Visibility = 'Collapsed' }
+}
+
+# ============================================================================
+#  МЯСТОТО В ПРОЗОРЕЦА: стъпките, логът и списъците получават колкото може повече
+#  Широк прозорец: състоянието и числата са в колона вдясно, а стъпките и логът - по цялата височина.
+#  Тесен прозорец: двата панела са ниски ленти отгоре; всички числа са зад „Подробности“.
+#  „Разшири“ ги скрива съвсем. Ако нещо изглежда забило, се показват сами - там са бутоните за спиране.
+# ============================================================================
+function Get-GuiPrefs {
+    # Запомнените избори за вида (ui.json) - таблица; празна, ако ги няма
+    $o = [ordered]@{}
+    try { foreach ($x in (Get-Content -LiteralPath $script:UiFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).PSObject.Properties) { $o[$x.Name] = $x.Value } } catch { }
+    return $o
+}
+
+function Set-GuiPref {
+    param([string]$Name, $Value)
+    $o = Get-GuiPrefs
+    $o[$Name] = $Value
+    Write-TextFileAtomic -Path $script:UiFile -Text (ConvertTo-Json -InputObject ([pscustomobject]$o) -Compress)
+}
+
+function Test-GuiLow {
+    # Нисък прозорец: лаптоп с 1080 точки и увеличение 125-150 %, или по-малък екран
+    $h = [double]$script:Gui.Window.ActualHeight
+    return ($h -gt 0 -and $h -lt 900)
+}
+
+function Test-GuiSlimList {
+    # Списък за избор на нисък прозорец: мястото е за самите карти
+    $g = $script:Gui
+    return ([string]$g.View -eq 'select' -and [bool]$g.SelId -and @('map', 'color') -notcontains [string]$g.SelMode -and (Test-GuiLow))
+}
+
+function Set-GuiHead {
+    # При отворена задача на нисък прозорец заглавието заема по-малко; при списък за избор е само един ред
+    $g = $script:Gui
+    $slim = ((Test-GuiLow) -and @('log', 'select') -contains [string]$g.View)
+    $list = ((Test-GuiSlimList) -and -not $g.CloseRequested)
+    Set-GuiSelSearchPlace
+    $key = ('{0}{1}{2}' -f $slim, (Test-GuiNarrow), $list)
+    if ($g.HeadKey -eq $key) { return }
+    $g.HeadKey = $key
+    $g.SubtitleText.TextWrapping = 'Wrap'; $g.SubtitleText.TextTrimming = 'None'
+    $g.SubtitleText.Visibility = 'Visible'; $g.TitleText.Margin = [System.Windows.Thickness]::new(0)
+    if ($slim) {
+        $g.HeadBar.Margin = [System.Windows.Thickness]::new(30, 15, 26, 6); $g.TitleText.FontSize = 24
+        if (Test-GuiNarrow) { $g.TitleText.FontSize = 20; $g.SubtitleText.TextWrapping = 'NoWrap'; $g.SubtitleText.TextTrimming = 'CharacterEllipsis' }
+        if ($list) {
+            $g.SubtitleText.Visibility = 'Collapsed'; $g.TitleText.Margin = [System.Windows.Thickness]::new(0, 2, 0, 0)
+            $g.HeadBar.Margin = [System.Windows.Thickness]::new(30, 11, 26, 5)
+        }
+    } else { $g.HeadBar.Margin = [System.Windows.Thickness]::new(30, 24, 26, 12); $g.TitleText.FontSize = 28 }
+}
+
+function Set-GuiSelSearchPlace {
+    # „Търси в списъка“ отива горе до бутоните, когато има място - така разделите се събират на един ред
+    $g = $script:Gui
+    $up = ((Test-GuiSlimList) -and [double]$g.SelectView.ActualWidth -ge 940)
+    if ($up -eq [bool]$g.SearchUp) { return }
+    $g.SearchUp = $up
+    $b = $g.SelSearchBox
+    if ($up) { $g.SelTop.Children.Remove($b); $b.Margin = [System.Windows.Thickness]::new(0, 0, 10, 0); $g.HeadRight.Children.Insert(0, $b) }
+    else { $g.HeadRight.Children.Remove($b); $b.Margin = [System.Windows.Thickness]::new(12, 0, 0, 0); $g.SelTop.Children.Insert(0, $b) }
+}
+
+function Set-GuiCell {
+    param($El, [int]$Row, [int]$Col, [int]$RowSpan, [int]$ColSpan, [double[]]$Margin)
+    [System.Windows.Controls.Grid]::SetRow($El, $Row); [System.Windows.Controls.Grid]::SetColumn($El, $Col)
+    [System.Windows.Controls.Grid]::SetRowSpan($El, $RowSpan); [System.Windows.Controls.Grid]::SetColumnSpan($El, $ColSpan)
+    if ($Margin) { $El.Margin = [System.Windows.Thickness]::new($Margin[0], $Margin[1], $Margin[2], $Margin[3]) }
+}
+
+function Set-GuiActLayout {
+    $g = $script:Gui
+    $w = [double]$g.LogView.ActualWidth; $h = [double]$g.LogView.ActualHeight
+    if ($w -lt 10 -or $h -lt 10) { return }
+    $side = ($w -ge 880)
+    $hide = ([bool]$g.ActWide -and -not [bool]$g.ActAlert)
+    $open = ($h -ge 760)
+    if ($null -ne $g.ActOpen) { $open = [bool]$g.ActOpen }
+    if ($side) { $open = $true }
+    $calm = ([bool]$g.ActCalm -and -not $open)
+    $same = ($open -and $g.Live -and $g.Live.Done)   # накрая същите числа са точно отдолу
+    $roomy = (($side -and $h -ge 640) -or (-not $side -and $h -ge 760))
+    $tiny = (-not $side -and $h -lt 480)   # най-малкият прозорец: времето и стъпката отиват на реда с разделите
+    $max = [double]::PositiveInfinity
+    if (-not $side) { $max = [math]::Max(150, [math]::Floor($h * 0.62)) }
+    $sig = ('{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $side, $hide, $open, $calm, $roomy, $max, $same, $tiny)
+    if ($g.ActSig -eq $sig) { return }
+    $g.ActSig = $sig
+    $vis = { param([bool]$On) if ($On) { 'Visible' } else { 'Collapsed' } }
+
+    $g.ActSide.Visibility = (& $vis (-not $hide))
+    $g.ActTop.Visibility = (& $vis ($hide -or $tiny))
+    $g.ActHero.Visibility = (& $vis (-not $tiny))
+    if ($g.ActWide) { $g.ActWideText.Text = 'Покажи данните'; $g.ActWideIcon.Text = [string][char]0xE73F }
+    else { $g.ActWideText.Text = 'Разшири'; $g.ActWideIcon.Text = [string][char]0xE740 }
+    $g.ActSide.MaxHeight = $max
+    if ($side) {
+        Set-GuiCell $g.ActSide 0 1 3 1 @(0, -4, -14, -10)
+        $g.ActSide.Width = 334
+        $g.ActSideBody.Margin = [System.Windows.Thickness]::new(14, 8, 18, 6)
+        Set-GuiCell $g.ActTabs 1 0 1 1 @(0, 4, 4, 0)
+        Set-GuiCell $g.LogHost 2 0 1 1
+        Set-GuiCell $g.ActScroll 2 0 1 1
+        # горният панел: кръгчето и времето на един ред, думите под тях
+        Set-GuiCell $g.ActIconBox 0 0 1 1 @(0, 0, 14, 0)
+        Set-GuiCell $g.ActClock 0 1 1 3 @(0, 0, 0, 0)
+        Set-GuiCell $g.ActWords 1 0 1 4 @(0, 10, 0, 0)
+        Set-GuiCell $g.ActBar 2 0 1 4 @(0, 12, 0, 0)
+        Set-GuiCell $g.ActCounts 3 0 1 4 @(0, 11, 0, 0)
+        $g.ActStep.MaxHeight = 76; $g.ActDetail.TextWrapping = 'Wrap'; $g.ActDetail.MaxHeight = 54
+        Set-GuiCell $g.ActBtns 1 0 1 2 @(0, 9, -8, -6)
+        $g.ActMetrics.Columns = 1
+    } else {
+        Set-GuiCell $g.ActSide 0 0 1 2 @(-16, -4, -14, 0)
+        $g.ActSide.Width = [double]::NaN
+        $g.ActSideBody.Margin = [System.Windows.Thickness]::new(16, 8, 18, 0)
+        Set-GuiCell $g.ActTabs 1 0 1 2 @(0, 4, 4, 0)
+        Set-GuiCell $g.LogHost 2 0 1 2
+        Set-GuiCell $g.ActScroll 2 0 1 2
+        Set-GuiCell $g.ActIconBox 0 0 1 1 @(0, 0, 16, 0)
+        Set-GuiCell $g.ActWords 0 1 1 1 @(0, 0, 0, 0)
+        Set-GuiCell $g.ActCounts 0 2 1 1 @(16, 0, 0, 0)
+        Set-GuiCell $g.ActClock 0 3 1 1 @(20, 0, 0, 0)
+        Set-GuiCell $g.ActBar 1 0 1 4 @(0, 12, 0, 0)
+        $g.ActStep.MaxHeight = 50; $g.ActDetail.TextWrapping = 'NoWrap'; $g.ActDetail.MaxHeight = [double]::PositiveInfinity
+        Set-GuiCell $g.ActBtns 0 1 1 1 @(14, 0, -8, -6)
+        $g.ActMetrics.Columns = 3
+    }
+    $right = -14.0
+    if ($side -and -not $hide) { $right = 0.0 }
+    $g.ActScroll.Margin = [System.Windows.Thickness]::new(-16, 0, $right, 0)
+    $g.ActMetrics.Visibility = (& $vis $open)
+    $g.ActMore.Visibility = (& $vis $open)
+    $g.ActSparkBox.Visibility = (& $vis $roomy)
+    # на нисък екран колоната се събира цяла: вторите редове на числата излизат при посочване
+    foreach ($k in @('Proc', 'Cpu', 'Ram', 'Disk', 'Net')) { $g.('ActS' + $k).Visibility = (& $vis ($roomy -or -not $side)) }
+    $sz = 58; if ($side -and -not $roomy) { $sz = 48 }
+    $g.ActIconBox.Width = $sz; $g.ActIconBox.Height = $sz
+    $g.ActProcs.Visibility = (& $vis ($roomy -or -not $side))
+    $g.ActMini.Visibility = (& $vis $calm)
+    $g.ActStateSub.Visibility = (& $vis (-not $calm -and -not $same))
+    $g.ActMoreBtn.Visibility = (& $vis (-not $side))
+    if ($open) { $g.ActMoreBtn.Content = 'По-кратко' } else { $g.ActMoreBtn.Content = 'Подробности' }
+    Set-GuiMotion
+}
+
+function Copy-GuiLog {
+    # „Копирай“: маркираното, а ако няма - целият лог
+    $g = $script:Gui
+    $t = ''
+    if (-not $g.LogBox.Selection.IsEmpty) { $t = [string]$g.LogBox.Selection.Text }
+    if (-not $t.Trim()) { $t = [string]([System.Windows.Documents.TextRange]::new($g.LogBox.Document.ContentStart, $g.LogBox.Document.ContentEnd)).Text }
+    $say = 'Копирано'
+    try { [System.Windows.Clipboard]::SetDataObject($t, $true) } catch { $say = 'Не стана - опитай пак' }
+    $g.ActCopy.Content = $say
+    if (-not $g.CopyTimer) {
+        $g.CopyTimer = [System.Windows.Threading.DispatcherTimer]::new()
+        $g.CopyTimer.Interval = [TimeSpan]::FromMilliseconds(1600)
+        $g.CopyTimer.Add_Tick({ $script:Gui.CopyTimer.Stop(); $script:Gui.ActCopy.Content = 'Копирай' })
+    }
+    $g.CopyTimer.Stop(); $g.CopyTimer.Start()
+}
+
+function Set-GuiSelLayout {
+    # Списъците за избор: на нисък прозорец всичко около картите се събира в по един ред, а на най-малкия
+    # търсенето и разделите се превъртат заедно с картите
+    $g = $script:Gui
+    $list = (@('map', 'color') -notcontains [string]$g.SelMode)
+    $roll = ([bool]$g.SelTight -and $list)
+    if ($roll -ne [bool]$g.SelRoll) {
+        $g.SelRoll = $roll
+        if ($roll) { $g.SelectView.Children.Remove($g.SelTop); $g.SelBody.Children.Insert(0, $g.SelTop) }
+        else { $g.SelBody.Children.Remove($g.SelTop); $g.SelectView.Children.Insert(0, $g.SelTop) }
+    }
+    $low = Test-GuiLow
+    $key = ('{0}|{1}' -f $low, $list)
+    if ($g.SelKey -ne $key) {
+        $g.SelKey = $key; $g.SelLow = $low
+        if ($low) {
+            $g.SelStrip.Padding = [System.Windows.Thickness]::new(20, 9, 8, 10); $g.SelStrip.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
+            $g.SelBar.Padding = [System.Windows.Thickness]::new(22, 9, 14, 9); $g.SelBar.Margin = [System.Windows.Thickness]::new(0, 6, 4, 14)
+        } else {
+            $g.SelStrip.Padding = [System.Windows.Thickness]::new(22, 13, 8, 14); $g.SelStrip.Margin = [System.Windows.Thickness]::new(0, 0, 0, 12)
+            $g.SelBar.Padding = [System.Windows.Thickness]::new(22, 13, 16, 13); $g.SelBar.Margin = [System.Windows.Thickness]::new(0, 8, 4, 16)
+        }
+        if ($low -and $list) {
+            $g.SelTop.Margin = [System.Windows.Thickness]::new(0, 0, 4, 1); $g.SelBody.Margin = [System.Windows.Thickness]::new(16, 5, 22, 8)
+            $g.SelBar.Padding = [System.Windows.Thickness]::new(18, 6, 8, 6); $g.SelBar.Margin = [System.Windows.Thickness]::new(0, 5, 4, 10)
+        } else { $g.SelTop.Margin = [System.Windows.Thickness]::new(0, 0, 4, 6); $g.SelBody.Margin = [System.Windows.Thickness]::new(16, 8, 22, 12) }
+    }
+    Set-GuiSelHead
+}
+
+function Set-GuiSelHead {
+    # Уводът, числата и бележката долу: на нисък прозорец са по един ред, „Повече“ ги показва целите
+    $g = $script:Gui
+    $list = (@('map', 'color') -notcontains [string]$g.SelMode)
+    $slim = ([bool]$g.SelLow -and $list)
+    $one = ($slim -or [double]$g.SelectView.ActualHeight -lt 620)
+    if ($one) { $g.SelNote.TextWrapping = 'NoWrap'; $g.SelNote.TextTrimming = 'CharacterEllipsis' } else { $g.SelNote.TextWrapping = 'Wrap'; $g.SelNote.TextTrimming = 'None' }
+    $vis = { param($c) if ($c) { 'Visible' } else { 'Collapsed' } }
+    if (-not $list) { $g.SelMini.Visibility = 'Collapsed'; $g.SelIntroMore.Visibility = 'Collapsed'; return }
+    $open = (-not $slim -or [bool]$g.SelHeadOpen)
+    $has = ([int]$g.SelMetricCount -gt 0)
+    $w = [double]$g.SelectView.ActualWidth
+    if ($has -and $w -gt 0) {
+        $one = 165; if ($slim) { $one = 190 }
+        $mc = [int][math]::Max(1, [math]::Min([int]$g.SelMetricCount, [math]::Floor($w / $one)))
+        if ($g.SelMetrics.Columns -ne $mc) { $g.SelMetrics.Rows = 0; $g.SelMetrics.Columns = $mc }
+    }
+    $g.SelStrip.Visibility = (& $vis ($has -and $open))
+    if ($open) { $g.SelIntro.MaxHeight = [double]::PositiveInfinity; $g.SelIntroMore.Text = 'По-малко' } else { $g.SelIntro.MaxHeight = 21; $g.SelIntroMore.Text = 'Повече' }
+    if ($slim) { $g.SelIntro.MaxWidth = 1400; $g.SelIntro.Cursor = 'Hand'; $gap = 5 } else { $g.SelIntro.MaxWidth = 920; $g.SelIntro.Cursor = $null; $gap = 10 }
+    $g.SelIntro.Margin = [System.Windows.Thickness]::new(2, 0, 0, $gap)
+    $g.SelIntroMore.Visibility = (& $vis ($slim -and ($has -or $g.SelIntro.Text)))
+    $room = $w - 640
+    $g.SelMini.MaxWidth = [math]::Max(0, $room)
+    $g.SelMini.Visibility = (& $vis ($slim -and -not $open -and $has -and $room -ge 200))
+}
+
+function Set-GuiSelCols {
+    # Картите в списъка за избор: в краткия списък са в две или три колони, ако ширината стига
+    $g = $script:Gui
+    # празният списък в PowerShell е „не“, затова се сравнява с $null
+    if ($null -eq $g.SelCards -or @('select', 'toggle') -notcontains [string]$g.SelMode) { return }
+    # лентата за превъртане се брои винаги - така ширината не се пресмята наново при всяка порция карти
+    $w = [math]::Floor([double]$g.SelectView.ActualWidth) - 20
+    if ($w -lt 60) { return }
+    # когато всяка карта има и бутон с различно действие, ѝ трябва повече ширина
+    $n = 1; $min = 450; if ($g.DenseAct) { $min = 560 }
+    if ($g.Dense) { $n = [int][math]::Max(1, [math]::Min(3, [math]::Floor(($w + 8) / $min))) }
+    $cw = [math]::Floor(($w - 8 * ($n - 1)) / $n)
+    if ($g.SelCardW -eq $cw -and $g.SelCardFull -eq $w) { return }
+    $g.SelCardW = $cw; $g.SelCardFull = $w; $g.SelColCount = $n
+    foreach ($c in $g.SelCards) { Set-GuiCardWidth $c }
+}
+
+function Set-GuiCardWidth {
+    param($E)
+    $g = $script:Gui
+    if (-not $g.SelCardW) { return }
+    # картата, отворена с „още“, заема целия ред - в тясна колона подробностите ѝ не се четат
+    if ($E.It.Big -or ($g.Dense -and -not $E.Dense)) { $E.Card.Width = $g.SelCardFull } else { $E.Card.Width = $g.SelCardW }
+    # в тясна колона състоянието се вижда от самия превключвател, а мястото е за името
+    if ($E.SwitchText) { if ($g.Dense -and $E.Dense -and $g.SelCardW -lt 540) { $E.SwitchText.Visibility = 'Collapsed' } else { $E.SwitchText.Visibility = 'Visible' } }
+}
+
+function Set-GuiCardDense {
+    # „Кратък списък“: име, етикети и един ред обяснение - събират се няколко пъти повече карти. „още“ отваря само тази карта.
+    param($E, [bool]$On)
+    if (-not $E.More -or $E.It.Big) { return }
+    $v = 'Visible'; if ($On) { $v = 'Collapsed' }
+    foreach ($x in $E.More) { $x.Visibility = $v }
+    if ($E.Keep) {
+        if ($On) { $E.Keep.TextWrapping = 'NoWrap'; $E.Keep.TextTrimming = 'CharacterEllipsis'; $E.Keep.Margin = [System.Windows.Thickness]::new(0, 3, 0, 0); $E.Keep.ToolTip = [string]$E.It.What }
+        else { $E.Keep.TextWrapping = 'Wrap'; $E.Keep.TextTrimming = 'None'; $E.Keep.Margin = $E.KeepMargin; $E.Keep.ToolTip = $null }
+    }
+    if ($On) { $E.Head.Orientation = 'Horizontal'; $E.Title.Margin = [System.Windows.Thickness]::new(0, 2, 12, 0) } else { $E.Head.Orientation = 'Vertical'; $E.Title.Margin = [System.Windows.Thickness]::new(0) }
+    if ($E.Icon) {
+        if ($On) { $E.Icon.LayoutTransform = [System.Windows.Media.ScaleTransform]::new(0.82, 0.82); $E.Icon.Margin = [System.Windows.Thickness]::new(0, 2, 14, 0) }
+        else { $E.Icon.LayoutTransform = $null; $E.Icon.Margin = $E.IconMargin }
+    }
+    if ($E.ActButton) {
+        # отметката стига; бутонът остава само ако в списъка има различни действия
+        if ($On) {
+            $E.ActButton.Padding = [System.Windows.Thickness]::new(10, 3, 10, 4); $E.ActButton.MinWidth = 0; $E.ActText.FontSize = 12.5; $E.ActButton.Margin = [System.Windows.Thickness]::new(10, 3, 0, 0)
+            if (-not $script:Gui.DenseAct -or $E.It.Locked) { $E.ActButton.Visibility = 'Collapsed' }
+            if (-not $E.It.Locked) { $E.Card.Cursor = 'Hand' }
+        } else {
+            $E.ActButton.Padding = [System.Windows.Thickness]::new(14, 7, 14, 8); $E.ActButton.MinWidth = 132; $E.ActText.FontSize = 13.5; $E.ActButton.Margin = [System.Windows.Thickness]::new(16, 0, 0, 0)
+            $E.ActButton.Visibility = 'Visible'; $E.Card.Cursor = $null
+        }
+    }
+    if ($E.Check -and $E.ActButton) { if ($On) { $E.Check.Margin = [System.Windows.Thickness]::new(0, 6, 13, 0) } else { $E.Check.Margin = [System.Windows.Thickness]::new(0, 8, 15, 0) } }
+    $E.Dense = $On
+    if ($script:Gui.Dense) { $E.Link.Visibility = 'Visible' } else { $E.Link.Visibility = 'Collapsed' }
+    if ($On) { $E.Link.Text = 'още' } else { $E.Link.Text = 'по-малко' }
+    $pad = 15; if ($On) { $pad = 9 }
+    $b = [double]$E.Card.BorderThickness.Left
+    $E.Card.Padding = [System.Windows.Thickness]::new(19 - $b, $pad - $b, 19 - $b, $pad - $b)
+}
+
+function Add-GuiCardDense {
+    # Какво остава от картата в краткия списък; извиква се, след като картата е готова
+    param($E, $Title, $Badges, $Body, $What, $Loss, $Icon, [int]$Index)
+    $g = $script:Gui
+    $E.Keep = $What
+    if ($Loss -and $g.DenseLoss) { $E.Keep = $Loss }
+    if ($E.Keep) { $E.KeepMargin = $E.Keep.Margin }
+    if ($Icon) { $E.Icon = $Icon; $E.IconMargin = $Icon.Margin }
+    $E.More = @($Body.Children | Where-Object { $_ -ne $Title -and $_ -ne $Badges -and $_ -ne $E.Keep })
+    $E.Title = $Title
+    $E.Head = [System.Windows.Controls.WrapPanel]::new(); $E.Head.Orientation = 'Vertical'
+    $Body.Children.Remove($Title); $Body.Children.Remove($Badges)
+    [void]$E.Head.Children.Add($Title); [void]$E.Head.Children.Add($Badges)
+    $Body.Children.Insert(0, $E.Head)
+    $E.Link = New-GuiText 'още' 12.5 $g.Palette.ACCENT 'SemiBold' 0
+    $E.Link.Cursor = 'Hand'; $E.Link.Tag = $Index; $E.Link.Margin = [System.Windows.Thickness]::new(2, 6, 6, 0); $E.Link.VerticalAlignment = 'Center'
+    $E.Link.Visibility = 'Collapsed'
+    $E.Link.Add_MouseLeftButtonUp({ $_.Handled = $true; $c = $script:Gui.SelCards[[int]$this.Tag]; Set-GuiCardDense $c (-not [bool]$c.Dense); if ($c.ActButton) { Update-GuiCardVisual $c }; Set-GuiCardWidth $c; $c.Card.UpdateLayout(); $c.Card.BringIntoView() })
+    [void]$Badges.Children.Add($E.Link)
+    if ($E.ActButton -and -not $E.It.Locked) {
+        # в краткия списък се отмята с натискане където и да е по картата
+        $E.Card.Tag = $Index
+        $E.Card.Add_MouseLeftButtonUp({ $c = $script:Gui.SelCards[[int]$this.Tag]; if ($c.Dense) { $_.Handled = $true; Set-GuiCardSelected $c (-not $c.Selected); Update-GuiSelCount } })
+    }
+    if ($g.Dense) { Set-GuiCardDense $E $true }
+}
+
+function Set-GuiDense {
+    param([bool]$On)
+    $g = $script:Gui
+    $g.Dense = $On; $g.DensePref = $On
+    try { Set-GuiPref 'Dense' $On } catch { }
+    if ($g.SelCards) { foreach ($c in $g.SelCards) { Set-GuiCardDense $c $On; if ($c.ActButton) { Update-GuiCardVisual $c } } }
+    Set-GuiSelCols
+}
+
+function Set-GuiSelBarRow {
+    # Бутоните долу минават на отделен ред само ако до тях не остава място за текста
+    $g = $script:Gui
+    $w = [double]$g.SelectView.ActualWidth
+    if ($w -lt 10) { return }
+    $b = $g.SelBarButtons
+    $b.Margin = [System.Windows.Thickness]::new(0)
+    $slim = ([bool]$g.SelLow -and $w -lt 1080 -and @('map', 'color') -notcontains [string]$g.SelMode)
+    foreach ($x in $b.Children) { if ($slim) { $x.Padding = [System.Windows.Thickness]::new(12, 7, 12, 8); $x.FontSize = 13.5 } else { $x.ClearValue([System.Windows.Controls.Control]::PaddingProperty); $x.ClearValue([System.Windows.Controls.Control]::FontSizeProperty) } }
+    $b.Measure([System.Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity))
+    if ($w - 40 - $b.DesiredSize.Width -lt 330) {
+        [System.Windows.Controls.Grid]::SetRow($b, 1); [System.Windows.Controls.Grid]::SetColumn($b, 0); [System.Windows.Controls.Grid]::SetColumnSpan($b, 2)
+        $b.HorizontalAlignment = 'Right'; $b.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
+    } else {
+        [System.Windows.Controls.Grid]::SetRow($b, 0); [System.Windows.Controls.Grid]::SetColumn($b, 1); [System.Windows.Controls.Grid]::SetColumnSpan($b, 1)
+    }
 }
 
 function Set-GuiActTab {
@@ -18929,11 +21176,11 @@ function Set-GuiActTab {
     $g = $script:Gui
     $on = $g.Window.FindResource('ChipOn'); $off = $g.Window.FindResource('Chip')
     if ($Tab -eq 'log') {
-        $g.ActScroll.Visibility = 'Collapsed'; $g.LogHost.Visibility = 'Visible'
+        $g.ActScroll.Visibility = 'Collapsed'; $g.LogHost.Visibility = 'Visible'; $g.ActCopy.Visibility = 'Visible'
         $g.ActTabFlow.Style = $off; $g.ActTabLog.Style = $on
         $g.LogBox.ScrollToEnd()
     } else {
-        $g.ActScroll.Visibility = 'Visible'; $g.LogHost.Visibility = 'Collapsed'
+        $g.ActScroll.Visibility = 'Visible'; $g.LogHost.Visibility = 'Collapsed'; $g.ActCopy.Visibility = 'Collapsed'
         $g.ActTabFlow.Style = $on; $g.ActTabLog.Style = $off
     }
 }
@@ -19197,7 +21444,9 @@ function Reset-GuiLive {
     $g.ActState.Text = 'Работи'
     $g.ActStateSub.Text = 'Събирам данни за процеса...'
     foreach ($k in @('Proc', 'Cpu', 'Ram', 'Disk', 'Net')) { $g.('ActV' + $k).Text = '-'; $g.('ActS' + $k).Text = '' }
-    $g.ActProcs.Text = ''
+    $g.ActProcs.Text = ''; $g.ActMini.Text = 'събирам данни...'
+    $g.ActAlert = $false; $g.ActCalm = $true
+    Set-GuiActLayout
     $g.ActLogTail.Text = ''; $g.ActLogTail.Visibility = 'Collapsed'
     $g.ActTaskMgr.Visibility = 'Collapsed'; $g.ActKill.Visibility = 'Collapsed'; $g.ActSkip.Visibility = 'Collapsed'
     $g.ActSpark.Children.Clear()
@@ -19414,6 +21663,9 @@ function Update-GuiLive {
         $brd = $p.ERR
     }
     $g.ActLive.BorderBrush = New-GuiBrush $brd
+    # на тесен прозорец спокойното състояние е един ред с числа; скритите данни се показват сами, ако нещо изглежда забило
+    $g.ActAlert = (-not $waiting -and (($step -and $step.Alert) -or $quiet -ge 240))
+    $g.ActCalm = (-not $waiting -and -not ($step -and ($step.Alert -or $step.Note)) -and $quiet -lt 45)
     if ($step) { $g.ActSkip.Visibility = 'Visible'; if ($L.Told -ne $step.Name) { $L.Told = $step.Name; $g.ActSkip.IsEnabled = $true } } else { $g.ActSkip.Visibility = 'Collapsed' }
     if (-not $waiting -and -not $step -and $quiet -ge 45) { $g.ActTaskMgr.Visibility = 'Visible' } else { $g.ActTaskMgr.Visibility = 'Collapsed' }
     if (-not $waiting -and -not $step -and $quiet -ge 120 -and $L.KillPid) { $g.ActKill.Visibility = 'Visible' } else { $g.ActKill.Visibility = 'Collapsed' }
@@ -19442,6 +21694,8 @@ function Update-GuiLive {
     $g.ActSDisk.Text = ('прочетени {0} · записани {1}' -f (Format-Size $L.Read), (Format-Size $L.Write))
     $g.ActVNet.Text = ((Format-Size $netRate) + '/s')
     $g.ActSNet.Text = ('изтеглени {0} (целият компютър)' -f (Format-Size $netTot))
+    $g.ActMini.Text = ('{0} · процесор {1:N0} % · памет {2} · диск {3}/s · интернет {4}/s' -f $g.ActVProc.Text, $totCpu, (Format-Size $totWs), (Format-Size $totIo), (Format-Size $netRate))
+    Set-GuiActLayout
 
     if ($childRows.Count -gt 0) {
         $top = @($childRows | Sort-Object -Property @{ Expression = 'Cpu'; Descending = $true }, @{ Expression = 'Age'; Descending = $false } | Select-Object -First 4)
@@ -19507,6 +21761,8 @@ function Complete-GuiLive {
     $g.ActLive.BorderBrush = New-GuiBrush $p.LINE
     $g.ActTaskMgr.Visibility = 'Collapsed'; $g.ActKill.Visibility = 'Collapsed'; $g.ActSkip.Visibility = 'Collapsed'
     $g.ActLogTail.Visibility = 'Collapsed'
+    $g.ActAlert = $false; $g.ActCalm = $false
+    Set-GuiActLayout
     $dur = Format-GuiDur ((Get-Date) - $L.Start).TotalSeconds
     $net = 0.0
     if ($L.Net0 -ge 0) { $net = [math]::Max(0.0, [PCOptimizerNative.LiveMon]::NetNow() - $L.Net0) }
@@ -19917,7 +22173,7 @@ function Start-GuiSpinner {
 function Set-GuiMotion {
     # Въртенето и пулсът вървят само докато ги гледаш. Скрита анимация пак кара процесора и видеокартата да рисуват.
     $g = $script:Gui
-    $on = [bool]($g.Act -and -not $g.Act.Done -and $g.LogView.Visibility -eq 'Visible' -and $g.Window.WindowState -ne 'Minimized')
+    $on = [bool]($g.Act -and -not $g.Act.Done -and $g.LogView.Visibility -eq 'Visible' -and $g.ActSide.Visibility -eq 'Visible' -and $g.Window.WindowState -ne 'Minimized')
     if ([bool]$g.Moving -eq $on) { return }
     $g.Moving = $on
     if ($on) {
@@ -19969,8 +22225,13 @@ function Set-GuiView {
         }
         'select' {
             $g.SelectView.Visibility = 'Visible'
+            Set-GuiSelHead
+            Set-GuiSelCols
+            Set-GuiSelBarRow
             $g.TitleText.Text = $g.CurrentTitle
-            if (-not $g.CloseRequested) { $g.SubtitleText.Text = 'Чака твоя избор - нищо не се променя, докато не натиснеш бутон.' }
+            $sub = 'Чака твоя избор - нищо не се променя, докато не натиснеш бутон.'
+            if ($g.SelMode -eq 'color') { $sub = 'Сменя се на живо, докато гледаш. Остава само ако натиснеш „Запази“.' }
+            if (-not $g.CloseRequested) { $g.SubtitleText.Text = $sub }
         }
         default {
             $g.LogView.Visibility = 'Visible'
@@ -19981,6 +22242,7 @@ function Set-GuiView {
     # тънката лента горе - само когато нещо работи, а ти гледаш друг екран
     if ($g.Handle -and ($View -eq 'home' -or $View -eq 'section')) { $g.Progress.Visibility = 'Visible' } else { $g.Progress.Visibility = 'Collapsed' }
     Update-GuiCloseTask
+    Set-GuiHead
     Set-GuiMotion
     if ($was -ne $View -and $was) {
         # екранът се появява плавно
@@ -20502,7 +22764,10 @@ function Update-GuiFromWorker {
     $s = $g.Sync
     $added = $false
     if ($g.Lifted.Count -gt 0) { Clear-GuiLift }
+    $follow = $true
     if (-not $s.Lines.IsEmpty) {
+        # логът следва края само ако си на края и не маркираш нищо
+        if ($g.LogHost.Visibility -eq 'Visible') { $follow = ($g.LogBox.Selection.IsEmpty -and ($g.LogBox.VerticalOffset + $g.LogBox.ViewportHeight) -ge ($g.LogBox.ExtentHeight - 80)) }
         # при много редове наведнъж - на порции по 40 мс, за да не спира прозорецът
         $item = $null
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -20512,7 +22777,7 @@ function Update-GuiFromWorker {
         }
     }
     if ($added) {
-        if ($g.LogHost.Visibility -eq 'Visible') { $g.LogBox.ScrollToEnd() }
+        if ($follow -and $g.LogHost.Visibility -eq 'Visible') { $g.LogBox.ScrollToEnd() }
         $sv = $g.ActScroll
         if ($sv.VerticalOffset -ge ($sv.ScrollableHeight - 60)) { $sv.ScrollToEnd() }
     }
@@ -20740,7 +23005,7 @@ function New-GuiSelCard {
         if (-not $It.Locked) {
             $ab.Cursor = 'Hand'
             $ab.ToolTip = 'Натисни, за да избереш или откажеш'
-            $ab.Add_MouseLeftButtonUp({ $c = $script:Gui.SelCards[[int]$this.Tag]; Set-GuiCardSelected $c (-not $c.Selected); Update-GuiSelCount })
+            $ab.Add_MouseLeftButtonUp({ $_.Handled = $true; $c = $script:Gui.SelCards[[int]$this.Tag]; Set-GuiCardSelected $c (-not $c.Selected); Update-GuiSelCount })
         }
         [System.Windows.Controls.DockPanel]::SetDock($ab, 'Right')
         [void]$dock.Children.Add($ab)
@@ -20799,10 +23064,11 @@ function New-GuiSelCard {
     if ($Mode -eq 'select' -and -not $It.Locked) {
         $title.Cursor = 'Hand'
         $title.Tag = $Index
-        $title.Add_MouseLeftButtonUp({ $c = $script:Gui.SelCards[[int]$this.Tag]; Set-GuiCardSelected $c (-not $c.Selected); Update-GuiSelCount })
+        $title.Add_MouseLeftButtonUp({ $_.Handled = $true; $c = $script:Gui.SelCards[[int]$this.Tag]; Set-GuiCardSelected $c (-not $c.Selected); Update-GuiSelCount })
     }
     [void]$body.Children.Add($title)
 
+    $wt = $null; $lossRow = $null
     $badges = [System.Windows.Controls.WrapPanel]::new()
     if ($Mode -eq 'select') {
         $pr = $g.SelData.Prio[[string]$It.Prio]
@@ -20993,6 +23259,9 @@ function New-GuiSelCard {
 
     [void]$dock.Children.Add($body)
     $card.Child = $dock
+    if ($Mode -eq 'select' -or $Mode -eq 'toggle') {
+        Add-GuiCardDense $entry $title $badges $body $wt $lossRow $iconBox $Index
+    }
     if ($Mode -eq 'select') { Update-GuiCardVisual $entry }
     return $entry
 }
@@ -21069,13 +23338,13 @@ function Update-GuiCardVisual {
         $E.ActIcon.Text = [string][char]0xE73E
         $E.ActIcon.Visibility = 'Visible'
         $E.ActIcon.Foreground = New-GuiBrush $col[3]
-        $E.ActText.Text = [string]$it.Done
+        $E.ActText.Text = [string]$it.Done; if ($E.Dense) { $E.ActText.Text = [string]$it.Act }
         $E.ActText.Foreground = New-GuiBrush $col[3]
         $E.Card.Background = New-GuiBrush $p.SELBG
         $E.Card.BorderBrush = New-GuiBrush $p.ACCENT
         # по-дебела рамка, но с по-малък отстъп - съдържанието остава точно на мястото си
         $E.Card.BorderThickness = [System.Windows.Thickness]::new(2)
-        $E.Card.Padding = [System.Windows.Thickness]::new(17, 13, 17, 13)
+        $E.Card.Padding = [System.Windows.Thickness]::new(17, $(if ($E.Dense) { 7 } else { 13 }), 17, $(if ($E.Dense) { 7 } else { 13 }))
     } else {
         $E.ActButton.Background = New-GuiBrush $p.BG
         $E.ActButton.BorderBrush = New-GuiBrush $p.LINE
@@ -21085,7 +23354,7 @@ function Update-GuiCardVisual {
         $E.Card.Background = New-GuiBrush $p.CARD
         $E.Card.BorderBrush = New-GuiBrush $p.LINE
         $E.Card.BorderThickness = [System.Windows.Thickness]::new(1)
-        $E.Card.Padding = [System.Windows.Thickness]::new(18, 14, 18, 14)
+        $E.Card.Padding = [System.Windows.Thickness]::new(18, $(if ($E.Dense) { 8 } else { 14 }), 18, $(if ($E.Dense) { 8 } else { 14 }))
     }
 }
 
@@ -21102,7 +23371,13 @@ function Update-GuiPicked {
     $p = $g.Palette
     $g.SelPickedList.Children.Clear()
     $sel = @($g.SelCards | Where-Object { $_.Selected -and -not $_.It.Locked })
-    if ($sel.Count -eq 0 -or $g.SelTight) { $g.SelPicked.Visibility = 'Collapsed'; return }
+    # на нисък прозорец избраните не изяждат списъка - показват се с бутона „Виж кои“ (и винаги преди да се започне)
+    $auto = ([double]$g.SelectView.ActualHeight -ge 820)
+    $g.SelPickedAuto = $auto
+    if ($sel.Count -eq 0 -or $auto) { $g.SelPickedBtn.Visibility = 'Collapsed' } else { $g.SelPickedBtn.Visibility = 'Visible' }
+    if ($sel.Count -eq 0) { $g.PickOpen = $false }
+    if ($g.PickOpen) { $g.SelPickedBtn.Content = 'Скрий ги' } else { $g.SelPickedBtn.Content = 'Виж кои' }
+    if ($sel.Count -eq 0 -or (-not $auto -and -not $g.PickOpen)) { $g.SelPicked.Visibility = 'Collapsed'; return }
     $g.SelPicked.Visibility = 'Visible'
     foreach ($grp in @($sel | Group-Object -Property { [string]$_.It.Done })) {
         $col = Get-GuiActionColors ([string]$grp.Group[0].It.ActKind)
@@ -21314,11 +23589,12 @@ function Update-GuiSelCount {
                 }
             }
             $txt = ('Избрани: {0}' -f $n)
-            if ($n -eq 0) { $txt = 'Още нищо не е избрано - отметни картите, които искаш' }
+            $slim = ($g.SelLow -and [double]$g.SelectView.ActualWidth -lt 1080)
+            if ($n -eq 0) { $txt = 'Още нищо не е избрано - отметни картите, които искаш'; if ($slim) { $txt = 'Още нищо не е избрано' } }
             if ($g.SelData.SizeLabel -and $size -ge 1) {
                 $sz = ('{0:N0} MB' -f $size)
                 if ($size -ge 1024) { $sz = ('{0:N1} GB' -f ($size / 1024)) }
-                $txt += (' · {0} ≈ {1}' -f $g.SelData.SizeLabel, $sz)
+                if ($slim) { $txt += (' · ≈ {0}' -f $sz) } else { $txt += (' · {0} ≈ {1}' -f $g.SelData.SizeLabel, $sz) }
             } elseif ($ram -ge 1) { $txt += (' · избраното използва ≈ {0:N0} MB RAM в момента' -f $ram) }
             $g.SelCount.Text = $txt
             Update-GuiPicked
@@ -21362,8 +23638,11 @@ function Show-GuiSelection {
     $g.SelMode = $mode
     $g.SelData = $d
     $g.SelNeedExplorer = $false
+    $g.PickOpen = $false; $g.SelPickedBtn.Visibility = 'Collapsed'; $g.SelDense.Visibility = 'Collapsed'; $g.SelKey = $null; $g.SelHeadOpen = $false; $g.SelCardW = $null; $g.SelMetricCount = 0
+    Set-GuiSelLayout
     $p = $g.Palette
     if ($mode -eq 'map') { Show-GuiMap $Req; return }
+    if ($mode -eq 'color') { Show-GuiColor $Req; return }
     $g.SelSearchBox.Visibility = 'Visible'
 
     # показатели
@@ -21375,6 +23654,17 @@ function Show-GuiSelection {
         $mv = New-GuiText ([string]$m[0]) 24 $p.TEXT 'Normal' 0
         if (([string]$m[0]).Length -gt 12) { $mv.FontSize = 17 }
         $mv.FontFamily = $g.Window.FindResource('Num')
+        if ($g.SelLow -and ([string]$m[0]).Length -le 9) {
+            # нисък прозорец: числото е до думите, а не над тях
+            $line = [System.Windows.Controls.DockPanel]::new(); $line.Margin = $sp.Margin
+            $mv.FontSize = 21; $mv.VerticalAlignment = 'Center'; $mv.Margin = [System.Windows.Thickness]::new(0, 0, 11, 0); $mv.TextWrapping = 'NoWrap'
+            $sp.Margin = [System.Windows.Thickness]::new(0); $sp.VerticalAlignment = 'Center'
+            [void]$sp.Children.Add((New-GuiText ([string]$m[1]) 12.5 $p.TEXT 'Normal' 0))
+            if ($m.Count -gt 2 -and $m[2]) { [void]$sp.Children.Add((New-GuiText ([string]$m[2]) 11.5 $p.MUTED 'Normal' 0)) }
+            [void]$line.Children.Add($mv); [void]$line.Children.Add($sp)
+            [void]$g.SelMetrics.Children.Add($line)
+            continue
+        }
         [void]$sp.Children.Add($mv)
         [void]$sp.Children.Add((New-GuiText ([string]$m[1]) 13 $p.TEXT 'Normal' 1))
         if ($m.Count -gt 2 -and $m[2]) { [void]$sp.Children.Add((New-GuiText ([string]$m[2]) 12 $p.MUTED 'Normal' 0)) }
@@ -21384,10 +23674,13 @@ function Show-GuiSelection {
     if ($metrics.Count -gt 0) {
         $mc = $metrics.Count
         if ($g.SelectView.ActualWidth -gt 0) { $mc = [int][math]::Max(1, [math]::Min($mc, [math]::Floor($g.SelectView.ActualWidth / 165))) }
+        if ($g.SelLow -and $g.SelectView.ActualWidth -gt 0) { $mc = [int][math]::Max(1, [math]::Min($mc, [math]::Floor($g.SelectView.ActualWidth / 190))) }
         $g.SelMetrics.Rows = 0; $g.SelMetrics.Columns = $mc; $g.SelStrip.Visibility = 'Visible'
     } else { $g.SelStrip.Visibility = 'Collapsed' }
+    $g.SelMini.Text = (@($metrics | ForEach-Object { $l = [string]$_[1]; if ($l -cmatch '^[А-ЯA-Z][а-яa-z]') { $l = $l.Substring(0, 1).ToLower() + $l.Substring(1) }; '{0}: {1}' -f $l, $_[0] }) -join ' · ')
     $g.SelIntro.Text = [string]$d.Intro
     if ($d.Intro) { $g.SelIntro.Visibility = 'Visible' } else { $g.SelIntro.Visibility = 'Collapsed' }
+    Set-GuiSelHead
 
     # филтри
     $g.SelSearch.Text = ''
@@ -21395,6 +23688,13 @@ function Show-GuiSelection {
     $g.SelHideUsed.IsChecked = $false
     if ($mode -eq 'select') { $g.SelOnlyRec.Visibility = 'Visible' } else { $g.SelOnlyRec.Visibility = 'Collapsed' }
     if ($mode -eq 'select' -and -not $d.NoUsedFilter) { $g.SelHideUsed.Visibility = 'Visible' } else { $g.SelHideUsed.Visibility = 'Collapsed' }
+    # кратък списък: както си избрал; ако не си - винаги, когато картите са повече
+    $many = (@('select', 'toggle') -contains $mode -and @($d.Items).Count -gt 5)
+    $g.Dense = $many; if ($null -ne $g.DensePref) { $g.Dense = ($many -and [bool]$g.DensePref) }
+    $g.DenseAct = (@($d.Items | ForEach-Object { [string]$_.Act } | Select-Object -Unique).Count -gt 1)
+    $g.DenseLoss = (@($d.Items | ForEach-Object { [string]$_.Loss } | Select-Object -Unique).Count -gt 1)
+    $g.SelDense.IsChecked = [bool]$g.Dense
+    if ($many) { $g.SelDense.Visibility = 'Visible' }
 
     # раздели и карти
     $items = @($d.Items | Where-Object { $_ })
@@ -21414,6 +23714,7 @@ function Show-GuiSelection {
         $b.Content = ('{0}  {1}' -f $c[1], $n)
         $b.Tag = [string]$c[0]
         $b.Style = $g.Window.FindResource('Chip')
+        if ($g.SelLow) { $b.Padding = [System.Windows.Thickness]::new(12, 4, 12, 5); $b.FontSize = 13.5; $b.Margin = [System.Windows.Thickness]::new(0, 0, 5, 4) }
         $b.Add_Click({ Set-GuiSelTab ([string]$this.Tag) })
         [void]$g.SelTabs.Children.Add($b)
     }
@@ -21450,7 +23751,7 @@ function Show-GuiSelection {
     }
     switch ($mode) {
         'select' {
-            & $add 'Само препоръчаните' 'Ghost' {
+            & $add 'Отметни препоръчаните' 'Ghost' {
                 Complete-GuiCards
                 foreach ($c in $script:Gui.SelCards) { Set-GuiCardSelected $c ([int]$c.It.Prio -eq 1 -and -not $c.It.InUse) }
                 Update-GuiSelCount
@@ -21477,8 +23778,8 @@ function Show-GuiSelection {
     $first = 'all'
     if ($d.DefaultTab) { $first = [string]$d.DefaultTab }
     Set-GuiSelTab $first
-    Update-GuiSelCount
     Set-GuiView 'select'
+    Update-GuiSelCount
     Request-GuiAttention
     if ($null -ne $g.BuildQueue -and $g.BuildQueue.Count -gt 0) {
         if (-not $g.BuildTimer) {
@@ -21502,8 +23803,9 @@ function New-GuiSelHeader {
     $g = $script:Gui
     $p = $g.Palette
     $h = [System.Windows.Controls.Border]::new()
-    $h.Padding = [System.Windows.Thickness]::new(2, 16, 0, 10)
-    $t = New-GuiText '' 17 $p.TEXT 'SemiBold' 0
+    $h.Padding = [System.Windows.Thickness]::new(2, 16, 0, 10); $hs = 17
+    if ($g.SelLow) { $h.Padding = [System.Windows.Thickness]::new(2, 7, 0, 6); $hs = 15.5 }
+    $t = New-GuiText '' $hs $p.TEXT 'SemiBold' 0
     $t.FontFamily = $g.Window.FindResource('Head')
     [void]$t.Inlines.Add([System.Windows.Documents.Run]::new([string]$Cat[1]))
     $r = [System.Windows.Documents.Run]::new(('   {0}' -f @($Group).Count))
@@ -21528,6 +23830,11 @@ function Add-GuiCardBatch {
             $h = New-GuiSelHeader $q.Head $q.Group
             [void]$g.SelList.Children.Add($h)
             [void]$g.SelHeaders.Add(@{ Cat = [string]$q.Head[0]; Block = $h })
+            $g.SelGroup = $null
+            if (@('select', 'toggle') -contains [string]$g.SelMode) {
+                $g.SelGroup = [System.Windows.Controls.WrapPanel]::new(); $g.SelGroup.Margin = [System.Windows.Thickness]::new(0, 0, -10, 0)
+                [void]$g.SelList.Children.Add($g.SelGroup)
+            }
             continue
         }
         $idx = $g.SelCards.Count
@@ -21539,7 +23846,11 @@ function Add-GuiCardBatch {
             $e = New-GuiSelCardFallback -It $q.It -Mode $g.SelMode -Index $idx
         }
         [void]$g.SelCards.Add($e)
-        [void]$g.SelList.Children.Add($e.Card)
+        if ($g.SelGroup) {
+            $e.Card.Margin = [System.Windows.Thickness]::new(0, 0, 8, 8)
+            Set-GuiCardWidth $e
+            [void]$g.SelGroup.Children.Add($e.Card)
+        } else { [void]$g.SelList.Children.Add($e.Card) }
         if ($Milliseconds -gt 0 -and $sw.ElapsedMilliseconds -ge $Milliseconds) { break }
     }
     if ($g.BuildQueue.Count -gt 0) {
@@ -21818,12 +24129,15 @@ function Update-GuiCardAt {
     # Рисува една карта наново на същото място (след като данните ѝ са сменени)
     param($Entry)
     $g = $script:Gui
-    $i = $g.SelList.Children.IndexOf($Entry.Card)
+    $box = $Entry.Card.Parent
+    if ($null -eq $box) { return $Entry }
+    $i = $box.Children.IndexOf($Entry.Card)
     if ($i -lt 0) { return $Entry }
     $n = New-GuiSelCard -It $Entry.It -Mode $g.SelMode -Index ([int]$Entry.Index)
     $n.Card.Visibility = $Entry.Card.Visibility
-    $g.SelList.Children.RemoveAt($i)
-    $g.SelList.Children.Insert($i, $n.Card)
+    $n.Card.Margin = $Entry.Card.Margin; $n.Card.Width = $Entry.Card.Width
+    $box.Children.RemoveAt($i)
+    $box.Children.Insert($i, $n.Card)
     $g.SelCards[[int]$Entry.Index] = $n
     return $n
 }
@@ -22247,11 +24561,15 @@ function Start-Gui {
             'ActSpin', 'ActSpinArc', 'ActSparkBox', 'ActMore', 'ActPct', 'ActDone', 'ActDoneIcon', 'ActPhase', 'ActStep', 'ActDetail', 'ActTime', 'ActCounter', 'ActBar',
             'ActOk', 'ActWarn', 'ActErr', 'ActTabFlow', 'ActTabLog', 'ActScroll', 'ActList', 'LogHost',
             'HeroCard', 'HomeInfo', 'ActHero',
+            'ActSide', 'ActSideBody', 'ActIconBox', 'ActWords', 'ActCounts', 'ActClock', 'ActBtns', 'ActMini', 'ActMoreBtn', 'ActTabs', 'ActTop', 'ActCopy', 'ActWideBtn', 'ActWideIcon', 'ActWideText',
+            'HeadBar', 'HeadRight', 'SelMini', 'SelIntroMore', 'SelTop', 'SelBody', 'SelBar', 'SelDense', 'SelPickedBtn',
             'ActLive', 'ActTaskMgr', 'ActKill', 'ActSkip', 'ActSaveLog', 'ActPulse', 'ActState', 'ActStateSub', 'ActMetrics', 'ActVProc', 'ActSProc', 'ActVCpu', 'ActSCpu',
             'ActVRam', 'ActSRam', 'ActVDisk', 'ActSDisk', 'ActVNet', 'ActSNet', 'ActSpark', 'ActProcs', 'ActLogTail')) {
         $g[$name] = $window.FindName($name)
     }
     $script:Gui = $g
+    $pref = Get-GuiPrefs
+    $g.ActWide = [bool]$pref['Wide']; $g.ActOpen = $pref['Open']; $g.DensePref = $pref['Dense']
     $g.Titles['setup-continue'] = 'Автоматична настройка на драйверите'
     $g.Titles['afterupgrade'] = 'Надстройване до Windows 11 - резултат'
     $g.Titles['measure'] = 'Резултат от оптимизацията'
@@ -22305,17 +24623,15 @@ function Start-Gui {
     $g.ActKill.Add_Click({ Stop-GuiLiveProcess })
     $g.ActSkip.Add_Click({ Skip-GuiStep })
     $g.ActSaveLog.Add_Click({ Start-GuiLogPack })
-    $g.ActLive.Add_SizeChanged({
-        try {
-            $gg = $script:Gui
-            $c = 5
-            if ($gg.ActLive.ActualWidth -lt 720) { $c = 3 }
-            if ($gg.ActMetrics.Columns -ne $c) { $gg.ActMetrics.Columns = $c; $gg.ActMetrics.Rows = 0 }
-        } catch { }
-    })
     $g.ActTabLog.Add_Click({ Set-GuiActTab 'log' })
-    # на нисък прозорец графиката се скрива, за да останат видими стъпките
-    $g.LogView.Add_SizeChanged({ $v = 'Visible'; if ($script:Gui.LogView.ActualHeight -lt 600) { $v = 'Collapsed' }; $script:Gui.ActSparkBox.Visibility = $v; $v = 'Visible'; if ($script:Gui.LogView.ActualHeight -lt 470) { $v = 'Collapsed' }; $script:Gui.ActMetrics.Visibility = $v; $script:Gui.ActMore.Visibility = $v })
+    $g.LogView.Add_SizeChanged({ try { Set-GuiActLayout } catch { } })
+    $g.ActWideBtn.Add_Click({ $gg = $script:Gui; $gg.ActWide = -not [bool]$gg.ActWide; try { Set-GuiPref 'Wide' ([bool]$gg.ActWide) } catch { }; Set-GuiActLayout })
+    $g.ActMoreBtn.Add_Click({ $gg = $script:Gui; $gg.ActOpen = ($gg.ActMetrics.Visibility -ne 'Visible'); try { Set-GuiPref 'Open' ([bool]$gg.ActOpen) } catch { }; Set-GuiActLayout })
+    $g.ActCopy.Add_Click({ Copy-GuiLog })
+    $g.SelPickedBtn.Add_Click({ $script:Gui.PickOpen = -not [bool]$script:Gui.PickOpen; Update-GuiPicked })
+    $g.SelDense.Add_Click({ Set-GuiDense ([bool]$this.IsChecked) })
+    $flip = { $gg = $script:Gui; if ($gg.SelLow -and $gg.SelIntroMore.Visibility -eq 'Visible') { $gg.SelHeadOpen = -not [bool]$gg.SelHeadOpen; Set-GuiSelHead } }
+    $g.SelIntro.Add_MouseLeftButtonUp($flip); $g.SelIntroMore.Add_MouseLeftButtonUp($flip); $g.SelMini.Add_MouseLeftButtonUp($flip)
     # Плочките се подреждат в колони според ширината - всички с еднакъв размер, без отрязан текст
     $g.HomeView.Add_SizeChanged({
         $gg = $script:Gui
@@ -22335,16 +24651,10 @@ function Start-Gui {
         $gg = $script:Gui
         $b = $gg.SelBarButtons
         if ($gg.SelMetricCount) {
-            $mc = [int][math]::Max(1, [math]::Min($gg.SelMetricCount, [math]::Floor($gg.SelectView.ActualWidth / 165)))
+            $mc = [int][math]::Max(1, [math]::Min($gg.SelMetricCount, [math]::Floor($gg.SelectView.ActualWidth / $(if ($gg.SelLow -and $gg.SelMode -ne 'color' -and $gg.SelMode -ne 'map') { 190 } else { 165 }))))
             if ($gg.SelMetrics.Columns -ne $mc) { $gg.SelMetrics.Rows = 0; $gg.SelMetrics.Columns = $mc }
         }
-        if ($gg.SelectView.ActualWidth -lt 1000) {
-            [System.Windows.Controls.Grid]::SetRow($b, 1); [System.Windows.Controls.Grid]::SetColumn($b, 0); [System.Windows.Controls.Grid]::SetColumnSpan($b, 2)
-            $b.HorizontalAlignment = 'Right'; $b.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
-        } else {
-            [System.Windows.Controls.Grid]::SetRow($b, 0); [System.Windows.Controls.Grid]::SetColumn($b, 1); [System.Windows.Controls.Grid]::SetColumnSpan($b, 1)
-            $b.Margin = [System.Windows.Thickness]::new(0)
-        }
+        Set-GuiSelBarRow
         # на по-нисък прозорец долните ленти се свиват, за да остане място за самите карти
         $vh = $gg.SelectView.ActualHeight
         if ($gg.SelectView.ActualWidth -lt 760) { $gg.SelSearchBox.Width = 170 } else { $gg.SelSearchBox.Width = 230 }
@@ -22353,16 +24663,17 @@ function Start-Gui {
         if ($tight -ne [bool]$gg.SelTight) {
             $gg.SelTight = $tight
             if ($tight) { $gg.SelNote.Visibility = 'Collapsed' } else { $gg.SelNote.Visibility = 'Visible' }
-            if ($gg.SelCards -and $gg.SelMode -eq 'select') { Update-GuiPicked }
+            if ($gg.SelId -and $gg.SelMode -eq 'color') { Update-GuiColorMetrics; Set-GuiColorLayout }
         }
-        $gg.SelPickedScroll.MaxHeight = [math]::Max(56, [math]::Min(110, $vh * 0.12))
+        if ($gg.SelId) { Set-GuiSelLayout }
+        if ($gg.SelCards -and $gg.SelMode -eq 'select' -and [bool]$gg.SelPickedAuto -ne ($vh -ge 820)) { Update-GuiPicked }
+        $gg.SelPickedScroll.MaxHeight = [math]::Max(64, [math]::Min(130, $vh * 0.2))
         if ($vh -lt 620) {
             $gg.SelPickedHead.Visibility = 'Collapsed'
-            $gg.SelNote.TextWrapping = 'NoWrap'; $gg.SelNote.TextTrimming = 'CharacterEllipsis'
         } else {
             $gg.SelPickedHead.Visibility = 'Visible'
-            $gg.SelNote.TextWrapping = 'Wrap'; $gg.SelNote.TextTrimming = 'None'
         }
+        if ($gg.SelId) { Set-GuiSelSearchPlace; Set-GuiSelCols }
     })
     $g.SelOnlyRec.Add_Click({ Update-GuiSelFilter })
     $g.SelHideUsed.Add_Click({ Update-GuiSelFilter })
@@ -22419,7 +24730,7 @@ function Start-Gui {
             $window.WindowState = 'Maximized'
         } else { $window.Left = $keep.Left; $window.Top = $keep.Top; $window.Width = $keep.Width; $window.Height = $keep.Height }
     }
-    $window.Add_SizeChanged({ Set-GuiSideCompact (Test-GuiNarrow); Set-GuiSideMeters })
+    $window.Add_SizeChanged({ Set-GuiSideCompact (Test-GuiNarrow); Set-GuiSideMeters; Set-GuiHead })
     $window.Add_StateChanged({ Set-GuiMotion })
     $g.SideFind.Add_Click({ Open-GuiSearch })
     $window.Add_SourceInitialized({ Set-GuiFrame; try { [void][PCOptimizerNative.Guard]::Attach(([System.Windows.Interop.WindowInteropHelper]::new($script:Gui.Window)).Handle) } catch { Write-Log ('Защитата на прозореца не тръгна: ' + $_.Exception.Message) 'WARN' } })
@@ -22470,6 +24781,7 @@ function Start-Gui {
             if ($r -ne 'Yes') { $_.Cancel = $true; return }
         }
         if ($script:GuiReopen) { try { if ($gg.ShowEvent) { $gg.ShowEvent.Close(); $gg.ShowEvent = $null } } catch { }; return }
+        if ('PCOptColor.Live' -as [type]) { try { [PCOptColor.Live]::Stop() } catch { } }   # незапазените цветове се връщат веднага
         $gg.Sync.Closing = $true
         try { $gg.Sync.AnswerReady.Set() } catch { }
         try {
