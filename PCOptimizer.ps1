@@ -58,6 +58,12 @@
     Събира логовете в един файл на работния плот (същото прави Save-Log.bat).
     Работи без администраторски права и докато прозорецът е блокирал.
 
+.PARAMETER Uninstall
+    Премахва инсталираната програма (пуска се от „Приложения“ на Windows). Пита, преди да изтрие нещо.
+
+.PARAMETER Probe
+    Пробно пускане преди обновяване: проверява дали този файл работи на компютъра, без да показва и променя нищо.
+
 .PARAMETER DriverFolder
     Папка с драйвери (няколко се разделят с |). По подразбиране се ползва
     папка „Drivers“ до програмата.
@@ -80,6 +86,8 @@ param(
     [switch]$AfterUpgrade,
     [switch]$CleanAuto,
     [switch]$SaveLog,
+    [switch]$Uninstall,
+    [switch]$Probe,
     [string]$DriverFolder = ''
 )
 
@@ -89,7 +97,7 @@ $ErrorActionPreference = 'Continue'
 #  Настройки
 # ============================================================================
 $script:AppName        = 'PC Optimizer'
-$script:AppVersion     = '4.2.1'
+$script:AppVersion     = '4.4.0'
 $script:AppDir         = Join-Path $env:ProgramData 'PCOptimizer'
 $script:ReportDir      = Join-Path $script:AppDir 'Reports'
 $script:StateFile      = Join-Path $script:AppDir 'state.json'
@@ -112,6 +120,8 @@ $script:IsWin11Upgrade = [bool]$Win11Upgrade
 $script:IsAfterUpgrade = [bool]$AfterUpgrade
 $script:IsCleanAuto    = [bool]$CleanAuto
 $script:IsSaveLog      = [bool]$SaveLog
+$script:IsUninstall    = [bool]$Uninstall
+$script:IsProbe        = [bool]$Probe
 if ($script:IsCleanAuto) { $script:IsAuto = $true }
 $script:DriverFolderParam = $DriverFolder
 $script:ContinueTaskName  = 'PCOptimizer Continue Setup'
@@ -354,6 +364,7 @@ function Start-Elevated {
     if ($script:IsWinTune) { $argList += '-WindowsSettings' }
     if ($script:IsWin11Upgrade) { $argList += '-Win11Upgrade' }
     if ($script:IsAfterUpgrade) { $argList += '-AfterUpgrade' }
+    if ($script:IsUninstall) { $argList += '-Uninstall' }
     if ($script:DriverFolderParam) { $argList += '-DriverFolder'; $argList += ('"{0}"' -f $script:DriverFolderParam) }
     try {
         # С прозорец: пускаме се в скрита конзола, за да не изскача Windows Terminal зад прозореца
@@ -1180,6 +1191,8 @@ function Get-VendorRecommendations {
 #  пълна настройка на няколко кръга с продължаване след рестарт
 # ============================================================================
 function Get-ScriptDir {
+    # Папката „до програмата“ - за архиви, драйвери и отчети. Инсталираната програма не държи такива неща в Program Files.
+    if (Test-AppInstalled) { return $script:AppDir }
     if ($script:ScriptPath) { return (Split-Path -Parent $script:ScriptPath) }
     return ''
 }
@@ -1282,6 +1295,11 @@ function Find-DriverFolders {
             $p = Join-Path $dir $name
             if ((Test-Path -LiteralPath $p -PathType Container) -and ($list -notcontains $p)) { $list += $p }
         }
+    }
+    if (Test-AppInstalled) {
+        # архивът от „Архив на драйверите“ на инсталираната програма е на работния плот
+        $p = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Drivers'
+        if ((Test-Path -LiteralPath $p -PathType Container) -and ($list -notcontains $p)) { $list += $p }
     }
     return $list
 }
@@ -3373,6 +3391,13 @@ function New-RegOp {
     return [pscustomobject]@{ Path = $Path; Name = $Name; Value = $Value; Type = $Type }
 }
 
+function Test-DeniedError {
+    param($Err)
+    $x = $Err.Exception
+    while ($x) { if ($x -is [System.UnauthorizedAccessException] -or $x -is [System.Security.SecurityException]) { return $true }; $x = $x.InnerException }
+    return $false
+}
+
 function Test-RegOpsApplied {
     param($Ops)
     foreach ($o in @($Ops)) {
@@ -3432,7 +3457,11 @@ function Get-OptSettings {
         Ops = @((New-RegOp 'HKCU:\Software\Policies\Microsoft\Windows\Explorer' 'DisableSearchBoxSuggestions' 1), (New-RegOp 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'BingSearchEnabled' 0)) }
 
     $widgetRam = Get-RamSum -Procs $Procs -Filter { param($x) ($x.Name -match '^Widgets(Service)?\.exe$') -or ($x.Name -eq 'msedgewebview2.exe' -and $x.Command -match 'WebExperience') }
-    $defs += @{ T = 'Уиджети / Новини и интереси на лентата на задачите'; Pr = 1; Ram = $widgetRam
+    # бутонът вече е махнат от Настройки
+    $widgetOff = ((Get-ThemeRegDword $adv 'TaskbarDa') -eq 0)
+    $defs += @{ T = 'Уиджети / Новини и интереси на лентата на задачите'; Pr = $(if ($widgetOff) { 2 } else { 1 }); Ram = $widgetRam
+        U = $(if ($widgetOff) { 'Бутонът вече е изключен от Настройки. Това спира и процесите отзад.' } else { '' })
+        Hint = 'Windows пази тази настройка и не дава на програми да я сменят. Изключи я ръчно: Настройки → Персонализиране → Лента на задачите → Уиджети'
         W = 'Панелът с новини, времето и реклами от MSN (бутонът в лентата на задачите). Работи постоянно на заден фон.'
         G = 'Освобождава памет (често 100-300 MB) и процесор от фоновите процеси на уиджетите.'
         L = 'Панелът с новини и времето.' + $managedNote
@@ -3522,7 +3551,7 @@ function Get-OptSettings {
         $detail = (@($d.Ops | ForEach-Object { '{0}\{1} = {2}' -f ($_.Path -replace ':', ''), $_.Name, $_.Value }) -join '; ')
         $items += New-OptItem -Category 'settings' -Title $d.T -What $d.W -Gain $d.G -Loss $d.L -Priority $d.Pr -Impact $d.I `
             -Reversible 'Да - с „История и връщане“.' -InUse ([bool]$d.InUse) -UsageNote ([string]$d.U) -RamMB ([double]$d.Ram) `
-            -Detail $detail -Action @{ Type = 'registry'; Ops = $d.Ops }
+            -Detail $detail -Action @{ Type = 'registry'; Ops = $d.Ops; Hint = [string]$d.Hint }
     }
 
     # Схема на захранване - само за настолни компютри (без батерия)
@@ -3722,6 +3751,7 @@ function Invoke-OptimizationActions {
                     if ($errs.Count -gt 0) { $msg += (' (без {0}: защитени от Windows)' -f $errs.Count) }
                 }
                 'registry' {
+                    $denied = 0
                     foreach ($op in @($a.Ops)) {
                         $exists = $false; $old = $null
                         $kind = [string]$op.Type
@@ -3733,11 +3763,21 @@ function Invoke-OptimizationActions {
                             # „%windir%\...“ се пази както е записано, а не вече разгънато
                             if ($kind -eq 'ExpandString') { $old = $rk.GetValue($op.Name, $null, 'DoNotExpandEnvironmentNames') }
                         } catch { }
-                        if (-not (Test-Path -LiteralPath $op.Path)) { New-Item -Path $op.Path -Force | Out-Null }
-                        New-ItemProperty -LiteralPath $op.Path -Name $op.Name -Value $op.Value -PropertyType $op.Type -Force -ErrorAction Stop | Out-Null
+                        try {
+                            if (-not (Test-Path -LiteralPath $op.Path)) { New-Item -Path $op.Path -Force -ErrorAction Stop | Out-Null }
+                            New-ItemProperty -LiteralPath $op.Path -Name $op.Name -Value $op.Value -PropertyType $op.Type -Force -ErrorAction Stop | Out-Null
+                        } catch {
+                            Write-Diag 'ПРОМЯНА' ('{0}\{1} = {2}: отказано - {3}' -f $op.Path, $op.Name, $op.Value, $_.Exception.Message)
+                            if (-not (Test-DeniedError $_)) { throw }
+                            $denied++; continue
+                        }
+                        Write-Diag 'ПРОМЯНА' ('{0}\{1}: {2} → {3}' -f $op.Path, $op.Name, $(if ($exists) { $old } else { '(няма)' }), $op.Value)
                         $undo += [pscustomobject]@{ Type = 'registry'; Title = $it.Title; Path = $op.Path; Name = $op.Name; Existed = $exists; Old = $old; ValueType = $kind }
                     }
+                    if ($denied -gt 0 -and $a.Hint) { throw [string]$a.Hint }
+                    if ($denied -gt 0 -and $denied -ge @($a.Ops).Count) { throw 'Windows или антивирусната програма не позволява тази настройка да се сменя от програма' }
                     $msg = 'Приложено'
+                    if ($denied -gt 0) { $msg += (' (без {0} от {1}: пазени от Windows)' -f $denied, @($a.Ops).Count) }
                 }
                 'defender' {
                     $pref = Get-MpPreference -ErrorAction Stop
@@ -3782,6 +3822,7 @@ function Invoke-OptimizationActions {
         } catch {
             $ok = $false
             $msg = $_.Exception.Message
+            if (Test-DeniedError $_) { $msg = 'Windows или антивирусната програма не позволява тази промяна' }
         }
         # записва се след всяка промяна - ако задачата бъде затворена по средата, направеното пак може да се върне
         if ($undo.Count -gt $savedOps) { Save-OptUndo -NewOps @($undo | Select-Object -Skip $savedOps) -Path $UndoFile; $savedOps = $undo.Count }
@@ -4666,6 +4707,16 @@ function Invoke-SelfTest {
             $cs = @(Get-ColorScreens (Get-ColorConfig))
             $cw = @(Get-ColorWatchProcs).Count
             ('{0} | екрани: {1} | програма отзад: {2}' -f $(if ((Get-ColorConfig).Enabled) { 'запазени цветове' } else { 'стандартни цветове' }), (@($cs | ForEach-Object { '{0} (крива: {1}, данни: {2}{3})' -f $_.Name, $(if ($_.Works) { 'да' } else { 'НЕ' }), $(if ($_.Edid.Ok) { 'да' } else { 'не' }), $(if ($_.Hdr) { ', HDR' } else { '' }) }) -join ', '), $(if ($cw -gt 0) { 'работи' } else { 'няма' }))
+        }
+        'Екран (само четене)' = {
+            if (-not (Initialize-DisplayNative)) { throw 'частта на C# не се зарежда' }
+            (@(Get-DisplayScreens | ForEach-Object { Get-DisplayText $_ }) -join ' | ')
+        }
+        'Инсталиране и обновяване (само четене)' = {
+            $c = Get-UpdateConfig
+            if ((Get-ScriptVersion $script:ScriptPath) -ne $script:AppVersion) { throw 'версията във файла не се чете' }
+            $r = Find-AppUpdate -Url $script:UpdateUrl -Current $script:AppVersion -Bad $c.Bad
+            ('{0}, режим „{1}“, {2}' -f $(if (Test-AppInstalled) { 'инсталирана' } else { 'пусната от папка' }), $c.Mode, $(if ($r.Ok) { 'в GitHub е ' + $r.Version } else { 'GitHub не отговори: ' + $r.Message }))
         }
         'Програми отзад (само четене)' = {
             $o = @()
@@ -6874,7 +6925,7 @@ function Get-InstalledPrograms {
     foreach ($k in $keys) {
         foreach ($e in @(Get-ItemProperty -Path $k -ErrorAction SilentlyContinue)) {
             $name = [string]$e.DisplayName
-            if (-not $name) { continue }
+            if (-not $name -or $e.PSChildName -eq 'PCOptimizer') { continue }
             if ($e.SystemComponent -eq 1 -or $e.ParentKeyName -or ([string]$e.ReleaseType -match 'Update|Hotfix')) { continue }
             $key = $name.ToLowerInvariant()
             if ($seen.ContainsKey($key)) { continue }
@@ -8276,7 +8327,7 @@ function Install-WingetAsUser {
         if (-not (Test-Path -LiteralPath $result)) {
             if (-not $root) { return $null }
             $w = Wait-InstallerTree -RootId $root -DoneFile $result -Name $Name -LogDir (Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir') -KeepDir $Dir -Updated $Updated
-            if ($w.Reason) { return [pscustomobject]@{ Code = -1; Reason = $w.Reason; Window = $w.Window; Minutes = $w.Minutes } }
+            if ($w.Reason) { return [pscustomobject]@{ Code = -1; Reason = $w.Reason; Window = $w.Window; Minutes = $w.Minutes; Started = $w.Started } }
         }
         Start-Sleep -Milliseconds 300
         $code = 0
@@ -8305,6 +8356,7 @@ function ConvertFrom-WingetBlockLog {
             }
         }
         elseif ($t -match '^Installer scope') { $kind = 'scope' }
+        elseif ($t -match '^Installed package type') { $kind = 'type' }
         elseif ($t -match '^Current OS') { $kind = 'os' }
         elseif ($t -match '^(Machine is not|System arch|Architecture)') { $kind = 'arch' }
         if (-not $why.ContainsKey($key)) { $why[$key] = @() }
@@ -8314,6 +8366,10 @@ function ConvertFrom-WingetBlockLog {
     $kinds = @($one | ForEach-Object { $why[$_][0] } | Select-Object -Unique)
     $res = [pscustomobject]@{ Kind = ''; Lang = $lang; Offer = '' }
     foreach ($k in 'locale', 'scope', 'os', 'arch') { if ($kinds -contains $k) { $res.Kind = $k; break } }
+    if (-not $res.Kind) {
+        # друг вид инсталатор (и често друг обхват): сложена е с програмата от сайта, а в каталога е msi за целия компютър
+        foreach ($k in $why.Keys) { if (@($why[$k]) -contains 'type' -and @($why[$k] | Where-Object { @('type', 'scope') -notcontains $_ }).Count -eq 0) { $res.Kind = 'type'; break } }
+    }
     if ($res.Kind -eq 'locale') {
         $en = @($one | Where-Object { $why[$_][0] -eq 'locale' } | ForEach-Object { ($_ -split ',')[-1].Trim() } | Where-Object { $_ -match '(?i)^en(-|$)' } | Select-Object -Unique)
         foreach ($p in 'en', 'en-US') { if (-not $res.Offer -and $en -contains $p) { $res.Offer = $p } }
@@ -8368,7 +8424,7 @@ function Get-StepStopText {
     $win = ''
     if ($R.Window) { $win = (' Чакаше отговор в прозорец „{0}“.' -f $R.Window) }
     switch ([string]$R.Reason) {
-        'skip'    { return ('Пропусната от теб.' + $win) }
+        'skip'    { return ('Пропусната от теб.' + $win + $(if ($R.Started) { ' Инсталаторът ѝ вече беше започнал, затова може да е останала наполовина - пусни „Обнови програмите“ пак и я изчакай.' } else { '' })) }
         'stuck'   { return ('Инсталаторът ѝ заби - {0} минути без признаци на живот. Спрях го и продължих.{1} Обнови я от самата програма.' -f [int]($script:InstallQuietSec / 60), $win) }
         'timeout' { return ('Спряна - работи {0} минути, без да свърши.' -f $R.Minutes) }
         'gone'    { return 'Прозорецът ѝ беше затворен, преди да свърши.' }
@@ -8387,6 +8443,11 @@ function Install-WingetPackage {
     $wargs = ('{0} --id "{1}" -e --source {2} --silent --accept-package-agreements --accept-source-agreements{3}' -f $verb, $Id, $Source, (Get-WingetQuietSwitch))
     if ($Locale) { $wargs += (' --locale {0}' -f $Locale) }
     elseif ($Upgrade) { $wargs += ' --verbose-logs' }   # ако откаже, причината вече е в лога му
+    $arch = ''
+    if ($Upgrade -and (Get-WingetQuietSwitch)) { $arch = Get-AppArch -Id $Id -Name $Name }
+    if ($arch) { $wargs += (' --architecture {0}' -f $arch) }
+    $before = ''
+    if ($Upgrade) { $before = Get-AppVersionNow $KeyPath }
     $upd = $null
     $since = (Get-Date).AddSeconds(-2)
     if ($Upgrade -and $Want) { $upd = @{ KeyPath = $KeyPath; Name = $Name; Version = $Want } }
@@ -8394,10 +8455,12 @@ function Install-WingetPackage {
     if (@('0x8A150056', '0x8A15007D') -contains ('0x{0:X8}' -f [int]$r.Code)) {
         Write-Host '   Инсталаторът не приема администраторски права - пускам го като обикновен потребител (ще се отвори малък прозорец)...' -ForegroundColor DarkGray
         $u = Install-WingetAsUser -Arguments $wargs -Name $Name -Dir $Dir -Updated $upd
-        if ($u) { $r = [pscustomobject]@{ Code = $u.Code; Tail = @(); Reason = $u.Reason; Window = $u.Window; Minutes = $u.Minutes } }
+        if ($u) { $r = [pscustomobject]@{ Code = $u.Code; Tail = @(); Reason = $u.Reason; Window = $u.Window; Minutes = $u.Minutes; Started = $u.Started } }
     }
     if ($r.Reason) {
         $new = ($r.Reason -eq 'updated')
+        # Windows Installer довършва започнатото и след като инсталаторът е спрян. Следващата програма трябва да го изчака.
+        if (-not $new -and $r.Started -and (Test-MsiBusy)) { [void](Wait-MsiFree -Name $Name -MaxSec 300 -Text 'Windows довършва започнатото, за да не остане наполовина') }
         if (-not $new -and $upd) { $new = [bool](Test-AppUpdated @upd) }
         if ($new) { return [pscustomobject]@{ Ok = $true; Message = 'Обновена (инсталаторът остана да чака, затова го спрях)'; Retry = $false } }
         return [pscustomobject]@{ Ok = $false; Message = (Get-StepStopText $r); Retry = $false }
@@ -8409,9 +8472,10 @@ function Install-WingetPackage {
             'locale' { $txt = ('Новата версия още я няма на {0} в каталога на winget, затова той не пипа твоята' -f (Get-LanguageName $b.Lang)) }
             'scope'  { $txt = 'Сложена е по друг начин (само за един потребител или за всички) - обнови я от самата програма' }
             'os'     { $txt = 'Новата версия иска по-нова Windows' }
-            'arch'   { $txt = 'Новата версия не е за този вид процесор' }
+            'arch'   { $txt = $(if ($arch) { 'В каталога няма 32-битова (x86) нова версия, каквато е твоята' } else { 'Новата версия не е за този вид процесор' }) }
+            'type'   { $txt = 'Сложена е с инсталатора от сайта ѝ, а в каталога новата версия е с друг вид инсталатор. winget не може да я сложи върху твоята - обнови я от самата програма' }
         }
-        if ($txt) { return [pscustomobject]@{ Ok = $false; Message = $txt; Retry = $false; Offer = $b.Offer; Lang = $b.Lang } }
+        if ($txt) { return [pscustomobject]@{ Ok = $false; Message = $txt; Retry = $false; Offer = $b.Offer; Lang = $b.Lang; Never = (@('scope', 'os', 'arch', 'type') -contains $b.Kind) } }
     }
     $res = Get-WingetResultText -Code $r.Code -Upgrade:$Upgrade
     $msg = [string]$res[1]
@@ -8423,7 +8487,32 @@ function Install-WingetPackage {
         elseif ($r.Tail.Count -gt 0 -and $msg -match '^Грешка 0x') { $msg += (' - ' + $r.Tail[-1]) }
     }
     $again = (-not $res[0] -and (@('0x8A150102', '0x8A15006D', '0x8A150008', '0x8A15002E', '0x8A150086') -contains ('0x{0:X8}' -f [int]$r.Code) -or $exit -eq '1618'))
-    return [pscustomobject]@{ Ok = [bool]$res[0]; Message = $msg; Retry = $again }
+    $old = $false
+    if ($res[0] -and $before) {
+        # „успешно“ от инсталатора не стига: сменила ли се е версията на точно тази програма?
+        for ($i = 0; $i -lt 8 -and (Get-AppVersionNow $KeyPath) -eq $before; $i++) { Start-Sleep -Seconds 1 }
+        if ((Get-AppVersionNow $KeyPath) -eq $before -and -not (Test-AppUpdated @upd)) {
+            $old = $true
+            $msg += (' без грешка, но Windows още показва старата версия {0}. Може да е нужен рестарт или новата да е сложена до старата' -f $before)
+            Write-Diag 'ПРОВЕРКА' ('{0}: инсталаторът каза „успешно“, а записът още е {1} (очаквана {2})' -f $Id, $before, $Want)
+        }
+    }
+    return [pscustomobject]@{ Ok = [bool]$res[0]; Message = $msg; Retry = $again; Old = $old }
+}
+
+function Get-AppVersionNow {
+    # Версията, която Windows показва в момента за точно този запис
+    param([string]$KeyPath)
+    if (-not $KeyPath) { return '' }
+    try { return [string](Get-ItemProperty -LiteralPath $KeyPath -Name 'DisplayVersion' -ErrorAction Stop).DisplayVersion } catch { return '' }
+}
+
+function Get-AppArch {
+    # „... (x86)“ на 64-битов Windows: winget сам избира 64-битовия инсталатор и 32-битовата програма си остава стара
+    param([string]$Id, [string]$Name)
+    if (-not [Environment]::Is64BitOperatingSystem -or $Id -match '(?i)x86|x64|arm64') { return '' }
+    if ($Name -match '(?i)[(\s](x86|32[- ]?bit)\b') { return 'x86' }
+    return ''
 }
 
 function Get-GitHubWindowsAsset {
@@ -10099,6 +10188,7 @@ function Get-UninstallEntries {
     $out = @()
     foreach ($k in $keys) {
         foreach ($sub in @(Get-ChildItem -LiteralPath $k.P -ErrorAction SilentlyContinue)) {
+            if ($sub.PSChildName -eq 'PCOptimizer') { continue }   # самата програма се маха от „Помощ → Инсталиране и обновяване“
             $e = $null
             try { $e = Get-ItemProperty -LiteralPath $sub.PSPath -ErrorAction Stop } catch { continue }
             $name = ([string]$e.DisplayName).Trim()
@@ -11276,16 +11366,155 @@ function Start-FileLockFlow {
 
 # ============================================================================
 #  ПОДРОБЕН ЛОГ: всяко пускане има свой файл в C:\ProgramData\PCOptimizer\Logs.
-#  „Файл за помощ“ събира логовете в един zip на работния плот. Нищо не се изпраща.
+#  Записва се всичко от отварянето до затварянето: екрани, натискания, списъци, избор, промени,
+#  процеси, натоварване и грешки (без текста, който пишеш). Бутонът „Лог“ го събира в един zip
+#  на работния плот. Нищо не се изпраща.
 # ============================================================================
 $script:DiagDir   = Join-Path $script:AppDir 'Logs'
-$script:DiagKeep  = 12
+$script:DiagKeep  = 30
 $script:DiagCrash = $null
 
 function Write-Diag {
     # Ред в подробния лог. Пише отделна нишка, затова не бави нито задачата, нито прозореца.
     param([string]$Kind, [string]$Text)
     if ('PCOptimizerNative.Diag' -as [type]) { try { [PCOptimizerNative.Diag]::Write($Kind, $Text) } catch { } }
+}
+
+function Write-DiagErrors {
+    # Грешките, които програмата е прихванала и подминала - често точно те обясняват защо нещо не е станало
+    param([string]$Where, [int]$Max = 40)
+    try {
+        $all = @($global:Error)
+        if ($all.Count -eq 0) { return }
+        $seen = [ordered]@{}
+        for ($i = $all.Count - 1; $i -ge 0; $i--) {
+            $e = $all[$i]
+            $m = ''; $at = ''
+            if ($e -is [System.Management.Automation.ErrorRecord]) {
+                $m = [string]$e.Exception.Message; $at = [string]$e.InvocationInfo.ScriptLineNumber
+                if ($e.CategoryInfo) { $at += (' ' + $e.CategoryInfo.Activity) }
+            } elseif ($e -is [System.Exception]) { $m = [string]$e.Message } else { $m = [string]$e }
+            $m = ($m -replace '\s+', ' ').Trim()
+            if (-not $m) { continue }
+            if ($m.Length -gt 300) { $m = $m.Substring(0, 300) + '...' }
+            $k = ('{0} (ред {1})' -f $m, $at.Trim())
+            $seen[$k] = 1 + [int]$seen[$k]
+        }
+        $n = 0
+        foreach ($k in $seen.Keys) {
+            $n++
+            if ($n -gt $Max) { Write-Diag 'ПОДМИНАТА' ('{0}: и още {1} вида' -f $Where, ($seen.Count - $Max)); break }
+            Write-Diag 'ПОДМИНАТА' ('{0}: {1}{2}' -f $Where, $k, $(if ($seen[$k] -gt 1) { ' × ' + $seen[$k] } else { '' }))
+        }
+        $global:Error.Clear()
+    } catch { }
+}
+
+function Write-DiagList {
+    # Какво е показал списъкът: всяка карта с отметката и състоянието ѝ
+    param($Items, [string]$Title)
+    try {
+        $all = @($Items)
+        $lines = New-Object 'System.Collections.Generic.List[string]'
+        $lines.Add(('„{0}“: {1} карти, предварително отметнати {2}' -f $Title, $all.Count, @($all | Where-Object { $_.Checked }).Count))
+        foreach ($x in @($all | Select-Object -First 300)) {
+            $mark = '[ ]'; if ($x.Checked) { $mark = '[x]' } elseif ($x.Locked) { $mark = '[-]' }
+            $what = ([string]$x.What -replace '\s+', ' '); if ($what.Length -gt 90) { $what = $what.Substring(0, 90) + '...' }
+            $more = ''; if ($x.InUse) { $more += ' | ползва се' }; if ($x.State) { $more += (' | ' + $x.State) }
+            $lines.Add(('{0} {1} {2} | {3}{4}' -f $mark, $x.Id, $x.Title, $what, $more))
+        }
+        if ($all.Count -gt 300) { $lines.Add(('... и още {0}' -f ($all.Count - 300))) }
+        Write-Diag 'СПИСЪК' ($lines -join "`n")
+    } catch { }
+}
+
+function Get-DiagSystemText {
+    # Какъв е компютърът: само техническото. Всяка част е отделно и се прескача, ако времето е изтекло.
+    param([datetime]$Until)
+    $o = New-Object 'System.Collections.Generic.List[string]'
+    $cim = { param($Class, $Filter, $Ns) $a = @{ ClassName = $Class; OperationTimeoutSec = 12; ErrorAction = 'Stop' }; if ($Filter) { $a.Filter = $Filter }; if ($Ns) { $a.Namespace = $Ns }; @(Get-CimInstance @a) }
+    $parts = [ordered]@{
+        'КОМПЮТЪР' = { $s = Get-SystemInfo; @(('{0} {1} | дънна платка {2} {3} | BIOS {4} {5:dd.MM.yyyy}' -f $s.Manufacturer, $s.Model, $s.BoardMaker, $s.BoardModel, $s.BiosVersion, $s.BiosDate), $s.OS, ('{0} | {1} GB RAM' -f $s.CPU, $s.RamGB)) + @($s.GPUs | ForEach-Object { '{0} | драйвер {1} от {2:dd.MM.yyyy}' -f $_.Name, $_.Version, $_.Date }) }
+        'ЕКРАНИ' = { if (Initialize-DisplayNative) { foreach ($s in @(Get-DisplayScreens)) { Get-DisplayText $s; '   {0} | {1} | показване {2} | предлага: {3}' -f $s.Dev, $s.Id, $s.Now.Scaling, ((@($s.Modes | Select-Object -First 12 | ForEach-Object { '{0}x{1}@{2}' -f $_.W, $_.H, $_.Hz[0] })) -join ' ') } } }
+        'ДИСКОВЕ' = { foreach ($d in (& $cim 'MSFT_PhysicalDisk' '' 'root/Microsoft/Windows/Storage')) { '{0} | вид {1} | състояние {2} | {3:N0} GB' -f ([string]$d.FriendlyName).Trim(), $d.MediaType, $d.HealthStatus, ($d.Size / 1GB) } }
+        'МРЕЖА' = { foreach ($n in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) { if ($n.NetworkInterfaceType -notmatch 'Loopback|Tunnel') { '{0} | {1} | {2} | {3:N0} Mbit/s' -f $n.Description, $n.NetworkInterfaceType, $n.OperationalStatus, ([math]::Max(0, $n.Speed) / 1e6) } } }
+        'УСТРОЙСТВА С ПРОБЛЕМ' = { foreach ($d in (& $cim 'Win32_PnPEntity' 'ConfigManagerErrorCode<>0')) { '{0} | код {1} | {2}' -f $d.Name, $d.ConfigManagerErrorCode, (([string]$d.DeviceID -split '\\')[0..1] -join '\') } }
+        'ЗАХРАНВАНЕ' = { @(& (Get-SystemExe 'powercfg.exe') /getactivescheme 2>$null) }
+        'УСЛУГИ' = { foreach ($s in @(Get-Service -Name 'msiserver', 'wuauserv', 'bits', 'TrustedInstaller', 'WSearch', 'SysMain', 'Winmgmt', 'Schedule', 'AppXSVC', 'InstallService', 'WidgetService', 'WinDefend', 'EventLog', 'VSS', 'swprv' -ErrorAction SilentlyContinue)) { '{0} | {1} | {2}' -f $s.Name, $s.Status, $s.StartType } }
+        'ЗАДАЧИ НА PC OPTIMIZER' = { foreach ($t in @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -match 'PC ?Optimizer' })) { $i = $t | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue; '{0} | {1} | последно {2} | резултат 0x{3:X} | {4} {5}' -f $t.TaskName, $t.State, $i.LastRunTime, [int64]$i.LastTaskResult, @($t.Actions)[0].Execute, @($t.Actions)[0].Arguments } }
+        'ОБНОВЛЕНИЯ НА WINDOWS' = { foreach ($h in @((& $cim 'Win32_QuickFixEngineering') | Sort-Object -Property InstalledOn -Descending | Select-Object -First 20)) { '{0} | {1} | {2:dd.MM.yyyy}' -f $h.HotFixID, $h.Description, $h.InstalledOn } }
+        'ИНСТАЛИРАНИ ПРОГРАМИ' = { foreach ($p in @(Get-UninstallEntries | Sort-Object -Property Name)) { '{0} | {1} | {2} | {3} | {4}' -f $p.Name, $p.Version, $p.InstallDate, $p.Type, $p.Scope } }
+    }
+    foreach ($k in $parts.Keys) {
+        $o.Add(''); $o.Add('== ' + $k)
+        if ((Get-Date) -gt $Until) { $o.Add('(пропуснато - събирането отне твърде дълго)'); continue }
+        try { $r = @(& $parts[$k]); if ($r.Count -eq 0) { $o.Add('(няма)') }; foreach ($x in $r) { $o.Add([string]$x) } } catch { $o.Add('(не се прочете: ' + $_.Exception.Message + ')') }
+    }
+    return ($o -join "`r`n")
+}
+
+function Get-DiagEventText {
+    # Какво е записал самият Windows за последните 7 дни
+    param([datetime]$Until)
+    $from = (Get-Date).AddDays(-7)
+    $ev = New-Object 'System.Collections.Generic.List[string]'
+    $q = @()
+    foreach ($p in 'Application Hang', 'Application Error', '.NET Runtime', 'MsiInstaller', 'Microsoft-Windows-RestartManager', 'Windows Error Reporting') { $q += @{ Max = 60; F = @{ LogName = 'Application'; ProviderName = $p; StartTime = $from } } }
+    $q += @{ Max = 150; F = @{ LogName = 'System'; Level = 1, 2, 3; StartTime = $from } }
+    $q += @{ Max = 50; F = @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-WindowsUpdateClient'; StartTime = $from } }
+    $q += @{ Max = 40; F = @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Level = 1, 2, 3; StartTime = $from } }
+    $q += @{ Max = 40; F = @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 1, 2; StartTime = $from } }
+    foreach ($one in $q) {
+        if ((Get-Date) -gt $Until) { $ev.Add('0000 (останалото е пропуснато - събирането отне твърде дълго)'); break }
+        try {
+            foreach ($e in @(Get-WinEvent -FilterHashtable $one.F -MaxEvents $one.Max -ErrorAction Stop)) {
+                # тези редове съдържат имена на отваряни сайтове
+                if ([string]$e.ProviderName -match 'DNS-Client') { continue }
+                $msg = (([string]$e.Message) -replace '\s+', ' ').Trim()
+                if ($msg.Length -gt 600) { $msg = $msg.Substring(0, 600) + '...' }
+                $ev.Add(('{0:yyyy-MM-dd HH:mm:ss} [{1} {2}] {3}' -f $e.TimeCreated, $e.ProviderName, $e.Id, $msg))
+            }
+        } catch { }
+    }
+    return ((@($ev | Select-Object -Unique | Sort-Object -Descending)) -join "`r`n")
+}
+
+function Get-DiagSessionSummary {
+    # Кратък преглед на този престой: колко е продължил, какво е пускано, какво не е станало
+    param([string]$File)
+    $o = @()
+    try {
+        $rx = '^\uFEFF?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.\d+ \[([^\]]+)\] (.*)$'
+        $first = ''; $last = ''; $tasks = @(); $bad = @(); $clicks = 0
+        $fs = New-Object System.IO.FileStream($File, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+        try {
+            while ($null -ne ($l = $sr.ReadLine())) {
+                if ($l -notmatch $rx) { continue }
+                $t = $Matches[1]; $k = $Matches[2]; $x = $Matches[3]
+                if (-not $first) { $first = $t }
+                $last = $t
+                if ($k -eq 'КЛИК') { $clicks++ }
+                elseif ($k -eq 'ЗАДАЧА') { $tasks += ('  {0}  {1}' -f $t.Substring(11), $x) }
+                elseif (@('ГРЕШКА', 'БЛОКИРА', 'СПРЯН') -contains $k -or ($k -eq 'ХОД' -and $x -match 'Неуспешно|Грешка|грешка|не се |Пропусната')) { $bad += ('  {0}  [{1}] {2}' -f $t.Substring(11), $k, $x.Trim()) }
+            }
+        } finally { $sr.Dispose() }
+        $o += ('Този престой: от {0} до {1}, натискания: {2}' -f $first, $last, $clicks)
+        $o += 'Задачи:'; if ($tasks.Count -eq 0) { $o += '  (няма)' } else { $o += @($tasks | Select-Object -Last 120) }
+        $o += 'Какво не е станало или е било спряно:'; if ($bad.Count -eq 0) { $o += '  (нищо)' } else { $o += @($bad | Select-Object -Last 80) }
+    } catch { $o += ('Прегледът на престоя не стана: ' + $_.Exception.Message) }
+    return $o
+}
+
+function ConvertTo-DiagPlain {
+    # Отчетите влизат като обикновен текст - без картинки и оформление
+    param([string]$Html)
+    $t = [regex]::Replace($Html, '(?is)<(script|style|svg|head)\b.*?</\1>', ' ')
+    $t = [regex]::Replace($t, '(?i)</(p|div|tr|li|h\d|section|table)>|<br\s*/?>', "`n")
+    $t = [regex]::Replace($t, '(?i)</t[dh]>', ' | ')
+    $t = [regex]::Replace($t, '(?s)<[^>]*>', '')
+    $t = [System.Net.WebUtility]::HtmlDecode($t)
+    return ([regex]::Replace([regex]::Replace($t, '[ \t]+', ' '), '(\s*\n\s*)+', "`r`n")).Trim()
 }
 
 function Get-WindowsLabel {
@@ -11335,6 +11564,7 @@ function Start-DiagSession {
 function Stop-DiagSession {
     param([string]$Why = 'Затворена нормално')
     if (-not ('PCOptimizerNative.Diag' -as [type])) { return }
+    Write-DiagErrors 'прозорец'
     try { [PCOptimizerNative.Diag]::Watch($false); Write-Diag 'КРАЙ' $Why; [PCOptimizerNative.Diag]::Flush(1500) } catch { }
 }
 
@@ -11407,6 +11637,7 @@ function Add-DiagFile {
 function New-DiagPackage {
     # Един zip на работния плот с всичко нужно, за да се види какво е станало
     param([string]$OutDir = '')
+    $t0 = Get-Date
     $stage = Join-Path $env:TEMP ('pco_log_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     if ('PCOptimizerNative.Diag' -as [type]) { try { [PCOptimizerNative.Diag]::Flush(1000) } catch { } }
     try {
@@ -11415,6 +11646,7 @@ function New-DiagPackage {
         $utf = New-Object System.Text.UTF8Encoding($true)
         $sum = New-Object 'System.Collections.Generic.List[string]'
         $sum.Add(('Файл за помощ на PC Optimizer {0}, {1:dd.MM.yyyy HH:mm:ss}' -f $script:AppVersion, (Get-Date)))
+        try { $uc = Get-UpdateConfig; $sum.Add(('Пусната: {0} | обновяване: {1}, проверено {2}, в GitHub {3}, предишна {4}' -f $(if (Test-AppInstalled) { 'инсталирана' } else { 'от папка' }), $uc.Mode, $uc.Checked, $uc.Latest, $uc.Previous.Version)) } catch { }
         $sum.Add(('Windows: {0}' -f (Get-WindowsLabel)))
         $sum.Add(('PowerShell: {0} | език: {1} | процесори: {2} | администратор: {3}' -f $PSVersionTable.PSVersion, (Get-Culture).Name, [Environment]::ProcessorCount, (Test-IsAdmin)))
         try { $up = [System.Diagnostics.Stopwatch]::GetTimestamp() / [double][System.Diagnostics.Stopwatch]::Frequency; $sum.Add(('Работи от: {0:N1} часа' -f ($up / 3600))) } catch { }
@@ -11423,11 +11655,29 @@ function New-DiagPackage {
         try { $wg = Get-WingetPath; if ($wg) { $sum.Add(('winget: {0} ({1})' -f (Get-WingetVersion), $wg)) } else { $sum.Add('winget: няма') } } catch { }
         try { $sum.Add(('Друга инсталация в момента: {0}' -f $(if (Test-MsiBusy) { 'да' } else { 'не' }))) } catch { }
 
-        # логовете на програмата
+        # целият лог на този престой - без изрязване
         $n = 0
-        foreach ($f in @(Get-ChildItem -LiteralPath $script:DiagDir -Filter 'session-*.log' -File -ErrorAction SilentlyContinue | Sort-Object -Property Name -Descending | Select-Object -First 8)) { if (Add-DiagFile $f.FullName (Join-Path $stage ('PCOptimizer\' + $f.Name)) 3000) { $n++ } }
+        $all = @(Get-ChildItem -LiteralPath $script:DiagDir -Filter 'session-*.log' -File -ErrorAction SilentlyContinue | Sort-Object -Property Name -Descending)
+        $cur = ''
+        if ('PCOptimizerNative.Diag' -as [type]) { $cur = [string][PCOptimizerNative.Diag]::File1 }
+        if (-not $cur -and $all.Count -gt 0) { $cur = $all[0].FullName }
+        if ($cur) {
+            if (Add-DiagFile $cur (Join-Path $stage 'current-session.log') 60000) { $n++ }
+            $sum.Add(''); foreach ($x in @(Get-DiagSessionSummary $cur)) { $sum.Add($x) }; $sum.Add('')
+        }
+        # предишните пускания
+        foreach ($f in @($all | Where-Object { $_.FullName -ne $cur } | Select-Object -First ($script:DiagKeep - 1))) { if (Add-DiagFile $f.FullName (Join-Path $stage ('PCOptimizer\' + $f.Name)) 8000) { $n++ } }
         foreach ($f in @($script:LogFile, ($script:LogFile + '.old'))) { if (Test-Path -LiteralPath $f) { [void](Add-DiagFile $f (Join-Path $stage ('PCOptimizer\' + (Split-Path -Leaf $f)))) } }
-        foreach ($f in @((Join-Path $env:TEMP 'PCOptimizer-ScreenColors.log'), (Join-Path $env:TEMP 'PCOptimizer-GameMode.log'), (Join-Path $env:TEMP 'PCOptimizer-DesktopStats.log'), $script:ColorCfgFile, $script:GameCfgFile)) { if ($f -and (Test-Path -LiteralPath $f)) { [void](Add-DiagFile $f (Join-Path $stage ('PCOptimizer\' + (Split-Path -Leaf $f)))) } }
+        foreach ($f in @((Join-Path $env:TEMP 'PCOptimizer-ScreenColors.log'), (Join-Path $env:TEMP 'PCOptimizer-GameMode.log'), (Join-Path $env:TEMP 'PCOptimizer-DesktopStats.log'))) { if ($f -and (Test-Path -LiteralPath $f)) { [void](Add-DiagFile $f (Join-Path $stage ('PCOptimizer\' + (Split-Path -Leaf $f)))) } }
+        # записаните настройки и какво е променяно
+        foreach ($f in @(Get-ChildItem -LiteralPath $script:AppDir -Filter '*.json' -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -lt 3MB })) { [void](Add-DiagFile $f.FullName (Join-Path $stage ('settings\' + $f.Name))) }
+        # последните отчети като текст
+        foreach ($f in @(Get-ChildItem -LiteralPath $script:ReportDir -Filter '*.html' -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -lt 6MB -and $_.LastWriteTime -gt (Get-Date).AddDays(-14) -and $_.Name -ne 'README.html' } | Sort-Object -Property LastWriteTime -Descending | Select-Object -First 12)) {
+            try {
+                New-Item -ItemType Directory -Path (Join-Path $stage 'reports') -Force | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $stage ('reports\' + $f.BaseName + '.txt')), (Hide-PersonalText (ConvertTo-DiagPlain ([System.IO.File]::ReadAllText($f.FullName)))), $utf)
+            } catch { }
+        }
         $sum.Add(('Логове на програмата: {0}' -f $n))
 
         # логовете на winget и инсталаторите от последната седмица
@@ -11437,20 +11687,19 @@ function New-DiagPackage {
                 if (Add-DiagFile $f.FullName (Join-Path $stage ('winget\' + $f.Name)) 700) { $w++ }
             }
         }
+        foreach ($f in @(Get-ChildItem -LiteralPath $script:DiagDir -Filter '*.log' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'session-*' -and $_.LastWriteTime -gt (Get-Date).AddDays(-7) } | Sort-Object -Property LastWriteTime -Descending | Select-Object -First 20)) {
+            if (Add-DiagFile $f.FullName (Join-Path $stage ('installers\' + $f.Name)) 700) { $w++ }
+        }
         $sum.Add(('Логове на winget и инсталаторите: {0}' -f $w))
 
-        # какво е записал Windows: блокирали и сринати програми, инсталирания
-        $ev = New-Object 'System.Collections.Generic.List[string]'
-        foreach ($q in @(@('Application Hang', 0), @('Application Error', 0), @('.NET Runtime', 0), @('MsiInstaller', 0), @('Microsoft-Windows-RestartManager', 0))) {
-            try {
-                foreach ($e in @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = $q[0]; StartTime = (Get-Date).AddDays(-7) } -MaxEvents 60 -ErrorAction Stop)) {
-                    $msg = (([string]$e.Message) -replace '\s+', ' ').Trim()
-                    if ($msg.Length -gt 600) { $msg = $msg.Substring(0, 600) + '...' }
-                    $ev.Add(('{0:yyyy-MM-dd HH:mm:ss} [{1} {2}] {3}' -f $e.TimeCreated, $q[0], $e.Id, $msg))
-                }
-            } catch { }
+        # какво е записал самият Windows
+        $until = $t0.AddSeconds(70)
+        [System.IO.File]::WriteAllText((Join-Path $stage 'windows-events.txt'), (Hide-PersonalText (Get-DiagEventText $until)), $utf)
+        foreach ($f in @('Logs\DISM\dism.log', 'Logs\CBS\CBS.log', 'INF\setupapi.dev.log')) {
+            $p = Join-Path $env:windir $f
+            if ((Get-Date) -lt $until -and (Test-Path -LiteralPath $p)) { [void](Add-DiagFile $p (Join-Path $stage ('windows\' + (Split-Path -Leaf $f))) 700) }
         }
-        [System.IO.File]::WriteAllText((Join-Path $stage 'windows-events.txt'), (Hide-PersonalText ((@($ev | Sort-Object -Descending)) -join "`r`n")), $utf)
+        [System.IO.File]::WriteAllText((Join-Path $stage 'computer.txt'), (Hide-PersonalText (Get-DiagSystemText $until)), $utf)
 
         # кои програми работят точно сега (само имена) и отворените прозорци на инсталатори
         $pl = New-Object 'System.Collections.Generic.List[string]'
@@ -11476,7 +11725,7 @@ function New-DiagPackage {
             try {
                 $zip = Join-Path $d ('PCOptimizer-log-{0}.zip' -f (Get-Date -Format 'yyyy-MM-dd-HHmmss'))
                 [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
-                Write-Diag 'ЛОГ' ('Файлът за помощ е записан: {0}' -f (Split-Path -Leaf $zip))
+                Write-Diag 'ЛОГ' ('Файлът за помощ е записан: {0} ({1}, за {2:N0} с)' -f (Split-Path -Leaf $zip), (Format-Size (Get-Item -LiteralPath $zip).Length), ((Get-Date) - $t0).TotalSeconds)
                 return [pscustomobject]@{ Ok = $true; File = $zip; Logs = $n; Winget = $w; Message = '' }
             } catch { $lastErr = $_.Exception.Message }
         }
@@ -11507,7 +11756,7 @@ function Invoke-SaveLogMode {
 $script:InstallQuietSec = 300
 $script:InstallMaxMin   = 60
 
-function Set-StepInfo { param([string]$Name, [string]$Note = '', [bool]$Alert = $false) }
+function Set-StepInfo { param([string]$Name, [string]$Note = '', [bool]$Alert = $false, [string]$Work = '') }
 function Clear-StepInfo { }
 function Test-StepSkip { return $false }
 
@@ -11521,7 +11770,7 @@ function Wait-InstallerTree {
     # Чака инсталатор, но не вечно. Връща защо е спряло чакането: '' (приключи сам), 'skip' (ти я пропусна),
     # 'stuck' (няма признаци на живот), 'timeout' (твърде дълго), 'updated' (новата версия е вътре, а инсталаторът виси), 'gone'
     param([int]$RootId, $Process, [string]$DoneFile, [string]$Name, [string]$LogDir, [string]$KeepDir, [hashtable]$Updated)
-    $out = [pscustomobject]@{ Reason = ''; Window = ''; Quiet = 0; Killed = 0; Minutes = 0 }
+    $out = [pscustomobject]@{ Reason = ''; Window = ''; Quiet = 0; Killed = 0; Minutes = 0; Started = $false }
     $w = $null
     if (Initialize-ProcMon) { try { $w = New-Object PCOptimizerNative.TreeWatch ($RootId, $LogDir) } catch { Write-Diag 'ГРЕШКА' ('Наблюдението не тръгна: ' + $_.Exception.Message) } }
     $begin = Get-Date
@@ -11547,6 +11796,7 @@ function Wait-InstallerTree {
             }
             $act = ($w.Cpu -ge 3 -or $w.Io -ge 50KB -or $w.MsiCpu -ge 3 -or $w.MsiIo -ge 50KB -or $w.LogGrew -or (-not $w.Installing -and $w.Net -ge 30KB))
             if ($act) { $lastAct = $now }
+            if ($w.Installing) { $out.Started = $true }
             if ($w.Io -ge 50KB -or $w.MsiIo -ge 50KB -or $w.LogGrew -or $w.Net -ge 30KB) { $lastData = $now }
             $quiet = ($now - $lastAct).TotalSeconds
             # отворен прозорец на инсталатор, който чака да натиснеш нещо
@@ -11578,7 +11828,15 @@ function Wait-InstallerTree {
                 Set-StepInfo $Name ('Инсталаторът не дава признаци на живот от {0}. Ако не тръгне, го спирам сам след {1} и продължавам нататък.' -f (Format-Clock $quiet), $left) $true
             } else {
                 $phase = 'Тегли се'; if ($w.Installing) { $phase = 'Инсталира се' }
-                Set-StepInfo $Name ('{0} · {1}' -f $phase, (Format-Clock ($now - $begin).TotalSeconds)) $false
+                # доказателство, че работи: колко е записал досега и кога е бил последният признак на живот
+                $did = ''
+                if ($w.Wrote -ge 1MB) { $did = ('записани {0}' -f (Format-Size $w.Wrote)) }
+                $live = 'работи'
+                if ($quiet -ge 8) { $live = ('последно движение преди {0} с' -f [int]$quiet) }
+                $note = ('{0} · {1} · {2}' -f $phase, (Format-Clock ($now - $begin).TotalSeconds), $live)
+                if ($did) { $note += (' · ' + $did) }
+                if ($w.Installing -and $quiet -lt 8 -and ($now - $begin).TotalSeconds -ge 150) { $note += '. Не е забил - големите програми отнемат 5-10 минути, изчакай го.' }
+                Set-StepInfo $Name $note $false $(if ($w.Installing -and $quiet -lt 30) { ('Последен признак на живот: преди {0} с.{1}' -f [int]$quiet, $(if ($did) { ' Досега са ' + $did + '.' } else { '' })) } else { '' })
             }
             if (($now - $lastLog).TotalSeconds -ge 30) {
                 $lastLog = $now
@@ -11603,24 +11861,28 @@ function Test-MsiBusy {
     # Windows Installer прави само по едно нещо наведнъж - тази ключалка е заета, докато инсталира
     $m = $null
     try {
-        if (-not [System.Threading.Mutex]::TryOpenExisting('Global\_MSIExecute', [ref]$m)) { return $false }
+        $m = [System.Threading.Mutex]::OpenExisting('Global\_MSIExecute', [System.Security.AccessControl.MutexRights]::Synchronize)
         $free = $false
         try { $free = $m.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $free = $true }
-        if ($free) { $m.ReleaseMutex() }
+        if ($free) { try { $m.ReleaseMutex() } catch { } }
         return (-not $free)
-    } catch { return $false }
+    } catch [System.Threading.WaitHandleCannotBeOpenedException] { return $false }
+    catch {
+        # ключалката я има, но Windows не дава да се погледне: заета е, ако инсталацията още е записана като започната
+        return ((Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\InProgress') -and @(Get-Process -Name 'msiexec' -ErrorAction SilentlyContinue).Count -gt 0)
+    }
     finally { if ($m) { $m.Dispose() } }
 }
 
 function Wait-MsiFree {
     # Изчаква друга инсталация (Windows Update, магазинът). Връща $false, ако не е свършила навреме.
-    param([string]$Name, [int]$MaxSec = 120)
+    param([string]$Name, [int]$MaxSec = 120, [string]$Text = 'Изчаквам друга инсталация да свърши')
     $begin = Get-Date; $said = $false
     while (Test-MsiBusy) {
         $sec = ((Get-Date) - $begin).TotalSeconds
         if ($sec -gt $MaxSec) { Clear-StepInfo; Write-Diag 'СТЪПКА' ('Windows Installer е зает повече от {0} с' -f $MaxSec); return $false }
-        if (-not $said) { $said = $true; Write-Host '   В момента върви друга инсталация - изчаквам я...' -ForegroundColor DarkGray }
-        Set-StepInfo $Name ('Изчаквам друга инсталация да свърши · {0}' -f (Format-Clock $sec)) $false
+        if (-not $said) { $said = $true; Write-Host ('   ' + $Text + '...') -ForegroundColor DarkGray }
+        Set-StepInfo $Name ('{0} · {1}' -f $Text, (Format-Clock $sec)) $false
         if (Test-StepSkip) { Clear-StepInfo; return $false }
         Start-Sleep -Milliseconds 700
     }
@@ -11767,14 +12029,14 @@ function Invoke-AppUpdateQueue {
         $r = Update-OneApp -Item $c -MayClose $may
         if ($r.PSObject.Properties['Offer'] -and $r.Offer) { $other += @{ Item = $c; Res = $r }; Say ('   {0}. Ще те попитам накрая.' -f $r.Message) Yellow; continue }
         if ($r.Retry) { $again += $c; Write-Host ('   {0} - ще опитам пак накрая.' -f $r.Message) -ForegroundColor Yellow; Write-Log ('   {0}: {1}' -f $c.Title, $r.Message) -NoDiag; continue }
-        if ($r.Ok) { Say ('   ' + $r.Message) Green } else { Say ('   ' + $r.Message) Red }
-        $results += [pscustomobject]@{ Title = ('{0} → {1}' -f $c.Title, $c.Action.Available); Ok = $r.Ok; Message = $r.Message }
+        if ($r.Ok) { Say ('   ' + $r.Message) $(if ($r.Old) { 'Yellow' } else { 'Green' }) } else { Say ('   ' + $r.Message) Red }
+        $results += [pscustomobject]@{ Title = ('{0} → {1}' -f $c.Title, $c.Action.Available); Ok = $r.Ok; Message = $r.Message; Old = [bool]$r.Old; Never = [bool]$r.Never; Id = $c.Action.Id; Version = $c.Action.Available }
     }
     foreach ($c in $again) {
         Say (' Втори опит: {0} → {1}' -f $c.Title, $c.Action.Available) Cyan
         $r = Update-OneApp -Item $c -MayClose $may
-        if ($r.Ok) { Say ('   ' + $r.Message) Green } else { Say ('   ' + $r.Message) Red }
-        $results += [pscustomobject]@{ Title = ('{0} → {1}' -f $c.Title, $c.Action.Available); Ok = $r.Ok; Message = $r.Message }
+        if ($r.Ok) { Say ('   ' + $r.Message) $(if ($r.Old) { 'Yellow' } else { 'Green' }) } else { Say ('   ' + $r.Message) Red }
+        $results += [pscustomobject]@{ Title = ('{0} → {1}' -f $c.Title, $c.Action.Available); Ok = $r.Ok; Message = $r.Message; Old = [bool]$r.Old; Never = [bool]$r.Never; Id = $c.Action.Id; Version = $c.Action.Available }
     }
     # само езикът пречи: winget може да сложи друг, но менютата ще се сменят - затова решаваш ти
     foreach ($o in $other) {
@@ -11787,7 +12049,7 @@ function Invoke-AppUpdateQueue {
             $r = [pscustomobject]@{ Ok = $false; Message = ('Остава сегашната на {0}. Новата версия още я няма на този език.' -f $from) }
             Say ('   ' + $r.Message) Yellow
         }
-        $results += [pscustomobject]@{ Title = ('{0} → {1}' -f $c.Title, $c.Action.Available); Ok = $r.Ok; Message = $r.Message }
+        $results += [pscustomobject]@{ Title = ('{0} → {1}' -f $c.Title, $c.Action.Available); Ok = $r.Ok; Message = $r.Message; Old = [bool]$r.Old; Never = [bool]$r.Never; Id = $c.Action.Id; Version = $c.Action.Available }
     }
     return $results
 }
@@ -11814,7 +12076,7 @@ function Invoke-WingetInstall {
     Remove-Item -LiteralPath $out, ($out + '.err'), ($out + '.in') -Force -ErrorAction SilentlyContinue
     $lines = @(($txt -split "[`r`n]+") | ForEach-Object { $_.Trim() } | Where-Object { $_ -and ($_ -notmatch '^[\s=\[\]\d.,%|\-\\/█▒]+$') -and ($_ -notmatch '█|▒') })
     Write-Diag 'ИЗХОД' ('winget за „{0}“: код 0x{1:X8}{2}, {3}{4}' -f $Name, $code, $(if ($w.Reason) { ', прекъсната: ' + $w.Reason } else { '' }), (Format-Clock ((Get-Date) - $begin).TotalSeconds), ("`n" + ((@($lines | Select-Object -Last 12)) -join "`n")))
-    return [pscustomobject]@{ Code = $code; Tail = @($lines | Select-Object -Last 4); Reason = $w.Reason; Window = $w.Window; Minutes = $w.Minutes }
+    return [pscustomobject]@{ Code = $code; Tail = @($lines | Select-Object -Last 4); Reason = $w.Reason; Window = $w.Window; Minutes = $w.Minutes; Started = $w.Started }
 }
 
 # ============================================================================
@@ -11998,6 +12260,10 @@ function Start-AppUpdatesFlow {
     $results = @()
     if ($chosen.Count -gt 0) { $results = @(Invoke-AppUpdateQueue $chosen) }
     foreach ($c in $chosen) { if ($ignore.ContainsKey($c.Action.Id)) { $ignore.Remove($c.Action.Id) } }
+    # тази версия няма да тръгне и следващия път - да не се предлага напразно
+    $never = @($results | Where-Object { $_.Never })
+    foreach ($x in $never) { $ignore[$x.Id] = $x.Version }
+    if ($never.Count -gt 0) { Say (' Скрих {0}: тази версия не може да се сложи оттук. Ще се предложи пак, щом излезе по-нова (раздел „Скрити версии“).' -f ((@($never | ForEach-Object { $_.Title })) -join ', ')) DarkGray }
     $rest = @($items | Where-Object { -not (@($ids) -contains $_.Id) -and -not $_.Locked -and $_.Category -ne 'hidden' })
     if ($rest.Count -gt 0) {
         Write-Host ''
@@ -12013,8 +12279,11 @@ function Start-AppUpdatesFlow {
         if ($okN -eq $results.Count) { Say (' Готово: обновени {0} от {1}.' -f $okN, $results.Count) Green }
         else {
             Say (' Готово: обновени {0} от {1}. Останалите са в отчета с причината.' -f $okN, $results.Count) Yellow
-            Write-Host ' Ако искаш да се види какво точно е станало: „Помощ → Файл за помощ“ събира логовете в един файл.' -ForegroundColor DarkGray
+            Write-Host ' Ако искаш да се види какво точно е станало: бутонът „Лог“ горе вдясно събира всичко в един файл.' -ForegroundColor DarkGray
         }
+        $oldN = @($results | Where-Object { $_.Old }).Count
+        if ($oldN -gt 0) { Say (' За {0} от тях Windows още показва старата версия. Рестартирай и пусни „Обнови програмите“ пак - ако още ги има, обнови ги от самите тях.' -f $oldN) Yellow }
+        if ((Test-PendingReboot) -or @($results | Where-Object { $_.Ok -and $_.Message -match 'рестарт' }).Count -gt 0) { Say ' Препоръчва се рестарт, за да се довършат обновленията.' Yellow }
         try { Open-Report (Save-ReportPage -Name 'AppUpdates_result.html' -Html (New-ReportPage -Title 'Обнови програмите - резултат' -BodyHtml (Get-ResultTableHtml -Results $results -Note 'Ако някоя програма даде грешка - обнови я от самата нея (Помощ → Провери за обновления) или я затвори и пусни пак тази опция.'))) } catch { }
     }
 }
@@ -13883,7 +14152,7 @@ public sealed class TreeWatch {
     readonly string logDir; readonly DateTime from = DateTime.Now.AddSeconds(-2);
     long lastTick = 0; double lastNet = -1; long logTotal = -1;
     public int[] Alive = new int[0];
-    public double Cpu, Io, MsiCpu, MsiIo, Net;
+    public double Cpu, Io, MsiCpu, MsiIo, Net, Wrote;
     public bool LogGrew, Installing;
 
     public TreeWatch(int root, string logDir) {
@@ -13901,10 +14170,12 @@ public sealed class TreeWatch {
         Scan();
         double sec = lastTick == 0 || dtMs <= 0 ? 0 : dtMs / 1000.0;
         lastTick = now == 0 ? 1 : now;
-        Sum(Alive, prev, sec, out Cpu, out Io);
+        double wa, wb;
+        Sum(Alive, prev, sec, out Cpu, out Io, out wa);
         List<int> msi = new List<int>();
         foreach (KeyValuePair<int, string> k in names) { if (string.Equals(k.Value, "msiexec.exe", StringComparison.OrdinalIgnoreCase) && !seen.ContainsKey(k.Key)) { msi.Add(k.Key); } }
-        Sum(msi.ToArray(), prevMsi, sec, out MsiCpu, out MsiIo);
+        Sum(msi.ToArray(), prevMsi, sec, out MsiCpu, out MsiIo, out wb);
+        Wrote += wa + wb;
         double n = LiveMon.NetNow();
         Net = (lastNet > 0 && sec > 0 && n >= lastNet) ? (n - lastNet) / sec : 0;
         lastNet = n;
@@ -13913,8 +14184,8 @@ public sealed class TreeWatch {
         logTotal = total;
         return true;
     }
-    static void Sum(int[] ids, Dictionary<int, long[]> old, double sec, out double cpu, out double io) {
-        cpu = 0; io = 0;
+    static void Sum(int[] ids, Dictionary<int, long[]> old, double sec, out double cpu, out double io, out double wrote) {
+        cpu = 0; io = 0; wrote = 0;
         Dictionary<int, long[]> next = new Dictionary<int, long[]>();
         foreach (int id in ids) {
             long[] s = ProcMon.Stat(id);
@@ -13923,8 +14194,8 @@ public sealed class TreeWatch {
             long[] p;
             if (sec > 0 && old.TryGetValue(id, out p) && p[5] == s[5]) {
                 cpu += 100.0 * (s[3] - p[3]) / (sec * 1e7);
-                io += ((s[0] - p[0]) + (s[1] - p[1])) / sec;
-            } else if (sec > 0) { io += (s[0] + s[1]) / sec; cpu += 5; }
+                io += ((s[0] - p[0]) + (s[1] - p[1])) / sec; wrote += s[1] - p[1];
+            } else if (sec > 0) { io += (s[0] + s[1]) / sec; cpu += 5; wrote += s[1]; }
         }
         old.Clear();
         foreach (KeyValuePair<int, long[]> k in next) { old[k.Key] = k.Value; }
@@ -14041,7 +14312,7 @@ public static class Diag {
     public static void Write(string kind, string text) {
         string f = file;
         if (f.Length == 0 || text == null) { return; }
-        if (size > 6000000 && kind != "ГРЕШКА" && kind != "КРАЙ" && kind != "ЗАДАЧА") { return; }
+        if (size > 60000000 && kind != "ГРЕШКА" && kind != "КРАЙ" && kind != "ЗАДАЧА") { return; }
         string t = text.TrimEnd().Replace("\r\n", "\n").Replace("\r", " ").Replace("\n", "\r\n        ");
         size += t.Length * 2 + 40;
         Append(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " [" + kind + "] " + t);
@@ -14082,6 +14353,45 @@ public static class Diag {
         do { try { Drain(); } catch { } if (queue.IsEmpty) { break; } Thread.Sleep(5); } while (DateTime.UtcNow.Ticks < until);
     }
 
+    // „Пулсът“ на компютъра в лога: веднъж в минута (на 20 секунди, докато върви задача) - какво е било натоварено и кой го е товарил
+    [StructLayout(LayoutKind.Sequential)] class MSX { public uint Len = 64; public uint Load; public ulong Total, Avail, PTotal, PAvail, VTotal, VAvail, X; }
+    [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] MSX m);
+    [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long i, out long k, out long u);
+    static Dictionary<int, long[]> vPrev; static long vIdle, vAll, vWhen; static int vLeft = 4;
+    static string Mb(double b) { return b >= 1073741824 ? (b / 1073741824).ToString("0.0") + " GB" : (b / 1048576).ToString("0") + " MB"; }
+    public static string Vitals() {
+        long i, k, u; GetSystemTimes(out i, out k, out u);
+        long now = DateTime.UtcNow.Ticks; double sec = (now - vWhen) / 1e7;
+        Dictionary<int, long[]> cur = new Dictionary<int, long[]>(); List<object[]> rows = new List<object[]>(); long[] me = null; int own = System.Diagnostics.Process.GetCurrentProcess().Id;
+        foreach (string l in ProcMon.List()) {
+            string[] f = l.Split('|'); int id = int.Parse(f[0]); if (id == 0) { continue; }
+            long[] s = ProcMon.Stat(id); if (s == null) { continue; }
+            cur[id] = s; if (id == own) { me = s; }
+            long[] p; double cpu = 0, io = 0;
+            if (vPrev != null && sec > 0 && vPrev.TryGetValue(id, out p) && p[5] == s[5]) { cpu = 100.0 * (s[3] - p[3]) / 1e7 / sec / Environment.ProcessorCount; io = ((s[0] - p[0]) + (s[1] - p[1])) / sec; }
+            rows.Add(new object[] { f[2], cpu, (double)s[4], io });
+        }
+        string res = "";
+        if (vPrev != null) {
+            StringBuilder sb = new StringBuilder(); double all = (k + u) - vAll;
+            sb.Append("процесор ").Append((all <= 0 ? 0 : 100 - 100.0 * (i - vIdle) / all).ToString("0")).Append("%");
+            MSX m = new MSX(); if (GlobalMemoryStatusEx(m)) { sb.Append(" | памет ").Append(m.Load).Append("%, свободни ").Append(Mb(m.Avail)); }
+            try { DriveInfo d = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory)); sb.Append(" | диск ").Append(d.Name.Substring(0, 2)).Append(" свободни ").Append(Mb(d.TotalFreeSpace)); } catch { }
+            string[] what = new string[] { " | процесор: ", " | памет: ", " | диск: " };
+            for (int c = 1; c <= 3; c++) {
+                int col = c; double min = c == 1 ? 1.5 : (c == 2 ? 3e8 : 5e5);
+                rows.Sort(delegate(object[] a, object[] b) { return ((double)b[col]).CompareTo((double)a[col]); });
+                StringBuilder one = new StringBuilder();
+                for (int j = 0; j < rows.Count && j < 4; j++) { double v = (double)rows[j][c]; if (v < min) { break; } if (one.Length > 0) { one.Append(", "); } one.Append(rows[j][0]).Append(' ').Append(c == 1 ? v.ToString("0") + "%" : Mb(v) + (c == 3 ? "/с" : "")); }
+                if (one.Length > 0) { sb.Append(what[c - 1]).Append(one); }
+            }
+            if (me != null) { sb.Append(" | PC Optimizer ").Append(Mb(me[4])); }
+            res = sb.ToString();
+        }
+        vPrev = cur; vIdle = i; vAll = k + u; vWhen = now;
+        return res;
+    }
+
     // прозорецът „удря пулс“ два пъти в секунда; ако пулсът спре - пише се кога, за колко и какво е правел
     public static int Beat() {
         long now = DateTime.UtcNow.Ticks, gap = now - Interlocked.Exchange(ref beat, now);
@@ -14101,6 +14411,7 @@ public static class Diag {
             if ((now - last) / 1e7 > 6) { Beat(); told = 0; Write("СЪН", "Компютърът е спал или е бил напълно зает " + ((now - last) / 1e7).ToString("0") + " с"); }
             last = now;
             if (!watching) { told = 0; continue; }
+            if (--vLeft <= 0) { vLeft = LiveMon.Last != null ? 20 : 60; try { string v = Vitals(); if (v.Length > 0) { Write("СИСТЕМА", v); } else { vLeft = 5; } } catch { } }
             double age = (now - Interlocked.Read(ref beat)) / 1e7;
             double next = told == 0 ? 4 : (told < 15 ? 15 : told + 60);
             if (age >= next) { told = age; Write("БЛОКИРА", "Прозорецът не отговаря от " + age.ToString("0") + " с" + (doing.Length > 0 ? " (докато: " + doing + ")" : "")); }
@@ -14155,6 +14466,7 @@ public static class LiveMon {
         string dirFile = "", dirFor = ""; LiveSample old = null;
         Dictionary<string, bool> extra = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         foreach (string x in extraNames) { extra[x] = true; }
+        Dictionary<int, object[]> told = new Dictionary<int, object[]>();
         while (g == gen) {
             try {
                 LiveSample s = new LiveSample();
@@ -14179,6 +14491,17 @@ public static class LiveMon {
                 foreach (int id in mine) { long[] st = ProcMon.Stat(id); if (st != null) { s.Stats[id] = st; string nm; int pp; names.TryGetValue(id, out nm); par.TryGetValue(id, out pp); own.Add(id + "|" + pp + "|" + nm + "|" + (id == me ? "own" : "child")); } }
                 foreach (KeyValuePair<int, string> k in names) { if (extra.ContainsKey(k.Value) && !s.Stats.ContainsKey(k.Key)) { long[] st = ProcMon.Stat(k.Key); if (st != null) { s.Stats[k.Key] = st; own.Add(k.Key + "|" + par[k.Key] + "|" + k.Value + "|extra"); } } }
                 s.Mine = own.ToArray();
+                // кой процес кога е тръгнал и свършил - за лога
+                foreach (string o in own) {
+                    string[] f = o.Split('|'); int id = int.Parse(f[0]); if (f[3] == "own") { continue; }
+                    object[] h; if (!told.TryGetValue(id, out h)) { h = new object[] { f[2], DateTime.Now, null }; told[id] = h; Diag.Write("ПРОЦЕС", (n == 0 ? "вече работи " : "тръгна ") + f[2] + " #" + id + " (от #" + f[1] + ")"); }
+                    h[2] = s.Stats[id];
+                }
+                foreach (int id in new List<int>(told.Keys)) {
+                    if (s.Stats.ContainsKey(id)) { continue; }
+                    object[] h = told[id]; long[] z = (long[])h[2]; told.Remove(id);
+                    Diag.Write("ПРОЦЕС", "свърши " + h[0] + " #" + id + ": видян " + (DateTime.Now - (DateTime)h[1]).TotalSeconds.ToString("0") + " с, процесор " + (z[3] / 1e7).ToString("0.0") + " с, прочетени " + (z[0] / 1048576) + " MB, записани " + (z[1] / 1048576) + " MB");
+                }
                 s.Net = NetNow();
                 if (n % 3 == 0 || old == null) {
                     if (mine.Count > 1) { foreach (string[] w in ProcMon.Windows(mine.GetRange(1, mine.Count - 1).ToArray(), false)) { s.Wins[int.Parse(w[0])] = w[3]; } }
@@ -15492,6 +15815,449 @@ function Get-GuiColorWindowScreen {
     return 0
 }
 
+# ---------------------------------------------------------------- екран: резолюция, мащаб и икони
+function Get-GuiDispScreen { return $script:Gui.SelData.Screens[[int]$script:Gui.SelData.Cur] }
+
+function Show-GuiDisplay {
+    param($Req)
+    $g = $script:Gui; $d = $Req.Data
+    $g.SelId = $Req.Id; $g.SelMode = 'display'; $g.SelData = $d
+    if (-not $g.Hwnd) { $g.Hwnd = ([System.Windows.Interop.WindowInteropHelper]::new($g.Window)).Handle }
+    $g.SelCards = New-Object System.Collections.ArrayList
+    $g.SelHeaders = New-Object System.Collections.ArrayList
+    $g.BuildQueue = $null
+    Clear-GuiIconQueue
+    foreach ($e in $g.SelIntro, $g.SelOnlyRec, $g.SelHideUsed, $g.SelSearchBox, $g.SelPicked) { $e.Visibility = 'Collapsed' }
+    if (-not $d.Placed) {
+        # първо екранът, на който има проблем; иначе - този с прозореца
+        $d.Placed = $true; $d.Cur = -1
+        for ($i = 0; $i -lt $d.Screens.Count; $i++) { if ($d.Cur -lt 0 -and (Get-DisplayVerdict $d.Screens[$i]).Kind -ne 'ok') { $d.Cur = $i } }
+        if ($d.Cur -lt 0) { $d.Cur = 0; for ($i = 0; $i -lt $d.Screens.Count; $i++) { if ($d.Screens[$i].Main) { $d.Cur = $i } } }
+    }
+    $g.SelTabs.Children.Clear()
+    foreach ($t in @(@('auto', 'Автоматично'), @('hand', 'Ръчно'))) {
+        $b = [System.Windows.Controls.Button]::new()
+        $b.Content = $t[1]; $b.Tag = $t[0]; $b.Style = $g.Window.FindResource('Chip')
+        $b.Add_Click({ Set-GuiDispTab ([string]$this.Tag) })
+        [void]$g.SelTabs.Children.Add($b)
+    }
+    $g.SelBarButtons.Children.Clear()
+    $g.DispBar = @{}
+    foreach ($x in @(@('old', 'Върни както беше', 'Ghost'), @('done', 'Готово', 'Ghost'), @('undo', 'Върни', 'Ghost'), @('keep', 'Запази', 'Primary'))) {
+        $b = [System.Windows.Controls.Button]::new()
+        $b.Content = $x[1]; $b.Tag = $x[0]; $b.Style = $g.Window.FindResource($x[2]); $b.Margin = [System.Windows.Thickness]::new(8, 2, 0, 2)
+        $b.Add_Click({ Invoke-GuiDispBar ([string]$this.Tag) })
+        [void]$g.SelBarButtons.Children.Add($b)
+        $g.DispBar[$x[0]] = $b
+    }
+    if (-not $g.DispHooked) {
+        $g.DispHooked = $true
+        $g.SelList.Add_SizeChanged({ if ($_.WidthChanged -and $script:Gui.SelMode -eq 'display' -and $script:Gui.SelId) { try { Set-GuiDispLayout } catch { } } })
+    }
+    $g.DispSeq = [PCOptDisp.Trial]::Seq; $g.DispLeft = -1; $g.DispFit = 0
+    Set-GuiDispTab ([string]$d.Tab)
+    Set-GuiView 'select'
+    if (-not $g.DispTimer) {
+        $g.DispTimer = [System.Windows.Threading.DispatcherTimer]::new([System.Windows.Threading.DispatcherPriority]::Normal)
+        $g.DispTimer.Interval = [TimeSpan]::FromMilliseconds(200)
+        $g.DispTimer.Add_Tick({ try { Update-GuiDispTick } catch { $script:Gui.DispTimer.Stop(); Register-GuiError $_ 'екран' } })
+    }
+    $g.DispTimer.Start()
+    Request-GuiAttention
+}
+
+function Set-GuiDispFit {
+    # Прозорецът да остане целият на екрана - иначе бутонът „Запази“ може да не се вижда
+    $g = $script:Gui
+    if ([string]$g.Window.WindowState -ne 'Normal') { return }
+    $a = [PCOptDisp.Win]::Area($g.Hwnd)
+    if (-not $a) { return }
+    $k = 1.0; try { $k = [System.Windows.PresentationSource]::FromVisual($g.Window).CompositionTarget.TransformToDevice.M11 } catch { }
+    $g.Window.MinWidth = [math]::Min(820.0, [math]::Floor($a[2] / $k)); $g.Window.MinHeight = [math]::Min(540.0, [math]::Floor($a[3] / $k))
+    [void][PCOptDisp.Win]::Fit($g.Hwnd)
+}
+
+function Update-GuiDispTick {
+    $g = $script:Gui; $d = $g.SelData
+    if (-not $g.SelId -or $g.SelMode -ne 'display') { $g.DispTimer.Stop(); return }
+    if ($g.DispFit -gt 0) { $g.DispFit--; if ($g.DispFit % 4 -eq 0) { Set-GuiDispFit } }
+    $q = [PCOptDisp.Trial]::Seq
+    if ($q -eq $g.DispSeq) {
+        $l = [PCOptDisp.Trial]::Left
+        if ([PCOptDisp.Trial]::State -eq 'try' -and $l -ne $g.DispLeft) { $g.DispLeft = $l; Set-GuiDispCount }
+        return
+    }
+    $g.DispSeq = $q; $g.DispLeft = -1
+    foreach ($s in $d.Screens) { foreach ($n in @([PCOptDisp.Trial]::Now)) { if ($n.Dev -eq $s.Dev) { $s.Now = $n } } }
+    $st = [PCOptDisp.Trial]::State; $k = [PCOptDisp.Trial]::Kind
+    if ($st -eq 'try') { $d.Kind = 'try'; $g.DispFit = 13; Set-GuiDispFit }
+    elseif ($st -eq '' -and $d.Kind -ne '') {
+        # пробата приключи
+        $d.Kind = ''; $g.DispFit = 13
+        $d.Msg = [PCOptDisp.Trial]::Msg; $d.Warn = ''
+        if ($k -eq 'bad') { $d.Warn = $d.Msg; $d.Msg = '' }
+        if ($k -eq 'kept') { Save-GuiDispKept }
+        if ($k -ne 'kept' -and $d.Back) { $d.Back = $false }
+        $d.Pre = @{}
+        foreach ($s in $d.Screens) { Write-Log ('Екран: {0} - {1} | {2}' -f $k, [PCOptDisp.Trial]::Msg, (Get-DisplayText $s $d.Card)) }
+        Set-GuiDispFit
+    }
+    Update-GuiDisp
+}
+
+function Save-GuiDispKept {
+    # Потвърдено: помни се какво е било преди първата промяна
+    $d = $script:Gui.SelData
+    foreach ($s in $d.Screens) {
+        $a = $d.Pre[$s.Id]; $n = $s.Now
+        if ($a -and ($a.W -ne $n.W -or $a.H -ne $n.H -or $a.Hz -ne $n.Hz -or $a.Dpi -ne $n.Dpi -or $a.Scaling -ne $n.Scaling)) {
+            if (-not $d.Old.Screens.ContainsKey($s.Id)) { $d.Old.Screens[$s.Id] = $a }
+            $d.Log.Add(('{0}: {1} × {2}, {3} Hz{4}' -f $s.Name, $n.W, $n.H, $n.Hz, $(if ($n.Dpi) { ', мащаб {0} %' -f $n.Dpi } else { '' })))
+        }
+        $o = $d.Old.Screens[$s.Id]
+        if ($o -and ($d.Back -or ($o.W -eq $n.W -and $o.H -eq $n.H -and $o.Hz -eq $n.Hz -and $o.Dpi -eq $n.Dpi -and $o.Scaling -eq $n.Scaling))) { $d.Old.Screens.Remove($s.Id) }
+    }
+    $d.Back = $false
+    try { Save-DisplayBackup $d.Old } catch { Write-Log ('Екран: предишното състояние не се записа: ' + $_.Exception.Message) 'WARN' }
+}
+
+function Send-GuiDisp {
+    # Нова проба. Старото се връща само, ако не бъде потвърдено.
+    param($Scr, [int]$W = 0, [int]$H = 0, [int]$Hz = 0, [int]$Scaling = 0, [int]$Dpi = 0, [int]$Step = 99)
+    $d = $script:Gui.SelData
+    if (-not $d.Pre) { $d.Pre = @{} }
+    if (-not $d.Pre.ContainsKey($Scr.Id)) { $n = $Scr.Now; $d.Pre[$Scr.Id] = @{ W = $n.W; H = $n.H; Hz = $n.Hz; Scaling = $n.Scaling; Dpi = $n.Dpi } }
+    $x = New-Object PCOptDisp.Want
+    $x.Dev = $Scr.Dev; $x.Name = $Scr.Name; $x.W = $W; $x.H = $H; $x.Hz = $Hz; $x.Scaling = $Scaling; $x.Dpi = $Dpi; $x.Step = $Step
+    $d.Msg = ''; $d.Warn = ''; $d.Kind = 'busy'
+    Write-Log ('Екран: проба на {0} - {1}x{2}@{3}, показване {4}, мащаб {5} (0 = без промяна)' -f $Scr.Name, $W, $H, $Hz, $Scaling, $(if ($Step -ne 99) { 'препоръчан {0:+0;-0;}' -f $Step } else { $Dpi }))
+    [PCOptDisp.Trial]::Begin($x)
+}
+
+function Set-GuiDispTab {
+    param([string]$Tab)
+    $g = $script:Gui
+    $g.SelData.Tab = $Tab
+    foreach ($b in $g.SelTabs.Children) { $b.Style = $g.Window.FindResource($(if ([string]$b.Tag -eq $Tab) { 'ChipOn' } else { 'Chip' })) }
+    Update-GuiDisp
+    $g.SelScroll.ScrollToTop()
+}
+
+function Update-GuiDisp {
+    $g = $script:Gui; $p = $g.Palette; $d = $g.SelData; $s = Get-GuiDispScreen
+    $at = $g.SelScroll.VerticalOffset
+    $g.SelList.Children.Clear()
+    $g.ColorPicks = @(); $g.DispCount = $null; $g.DispGrid = $null
+    Update-GuiDispMetrics
+    # пробата и съобщенията са най-отгоре
+    if ([PCOptDisp.Trial]::State -eq 'try') {
+        $c = New-GuiColorCard; $c.Background = New-GuiBrush $p.WARNSOFT; $c.BorderBrush = New-GuiBrush $p.WARN
+        $dp = [System.Windows.Controls.DockPanel]::new()
+        $g.DispCount = New-GuiText '' 34 $p.TEXT 'SemiBold' 0; $g.DispCount.FontFamily = $g.Window.FindResource('Num'); $g.DispCount.MinWidth = 62; $g.DispCount.VerticalAlignment = 'Center'
+        [System.Windows.Controls.DockPanel]::SetDock($g.DispCount, 'Left'); [void]$dp.Children.Add($g.DispCount)
+        $sp = [System.Windows.Controls.StackPanel]::new(); $sp.VerticalAlignment = 'Center'
+        [void]$sp.Children.Add((New-GuiText 'Така добре ли се вижда?' 16 $p.TEXT 'SemiBold' 0))
+        [void]$sp.Children.Add((New-GuiText 'Ако да - натисни „Запази“. Ако не, или ако екранът почернее, не прави нищо: старото се връща само.' 13.5 $p.TEXT 'Normal' 2))
+        $n = [string][PCOptDisp.Trial]::Note; if ($n) { [void]$sp.Children.Add((New-GuiText $n 13 $p.MUTED 'Normal' 4)) }
+        $wp = [System.Windows.Controls.WrapPanel]::new(); $wp.Margin = [System.Windows.Thickness]::new(0, 9, 0, 0)
+        foreach ($x in @(@('keep', 'Запази', 'Primary'), @('undo', 'Върни веднага', 'Secondary'))) {
+            $b = [System.Windows.Controls.Button]::new(); $b.Content = $x[1]; $b.Tag = $x[0]; $b.Style = $g.Window.FindResource($x[2]); $b.Margin = [System.Windows.Thickness]::new(0, 0, 8, 0)
+            $b.Add_Click({ Invoke-GuiDispBar ([string]$this.Tag) }); [void]$wp.Children.Add($b)
+        }
+        [void]$sp.Children.Add($wp)
+        [void]$dp.Children.Add($sp); $c.Child = $dp
+        [void]$g.SelList.Children.Add($c)
+        $at = 0
+    } else {
+        $notes = @($d.Notes); if ($d.Warn) { $notes = @($d.Warn) + $notes }
+        if ($notes.Count -gt 0) {
+            $c = New-GuiColorCard; $c.Background = New-GuiBrush $p.WARNSOFT; $c.BorderBrush = New-GuiBrush $p.WARN; $c.Padding = [System.Windows.Thickness]::new(16, 10, 16, 12)
+            foreach ($n in $notes) { [void]$c.Child.Children.Add((New-GuiText ([string]$n) 13.5 $p.TEXT 'Normal' 2)) }
+            [void]$g.SelList.Children.Add($c)
+        }
+    }
+    if ($d.Screens.Count -gt 1) {
+        $wp = [System.Windows.Controls.WrapPanel]::new(); $wp.Margin = [System.Windows.Thickness]::new(0, 0, 0, 8)
+        $t = New-GuiText 'Кой екран настройваш:' 13.5 $p.MUTED 'Normal' 0; $t.VerticalAlignment = 'Center'; $t.Margin = [System.Windows.Thickness]::new(2, 0, 10, 6); [void]$wp.Children.Add($t)
+        for ($i = 0; $i -lt $d.Screens.Count; $i++) {
+            $b = [System.Windows.Controls.Button]::new(); $b.Content = [string]$d.Screens[$i].Name; $b.Tag = $i
+            $b.Style = $g.Window.FindResource($(if ($i -eq $d.Cur) { 'ChipOn' } else { 'Chip' }))
+            $b.Add_Click({ $script:Gui.SelData.Cur = [int]$this.Tag; $script:Gui.SelData.More = $false; Update-GuiDisp })
+            [void]$wp.Children.Add($b)
+        }
+        [void]$g.SelList.Children.Add($wp)
+    }
+    $grid = [System.Windows.Controls.Grid]::new()
+    foreach ($i in 0, 1) { [void]$grid.ColumnDefinitions.Add([System.Windows.Controls.ColumnDefinition]::new()); $rd = [System.Windows.Controls.RowDefinition]::new(); $rd.Height = [System.Windows.GridLength]::Auto; [void]$grid.RowDefinitions.Add($rd) }
+    $g.DispGrid = $grid; $g.DispLeftCard = New-GuiDispProof $s; $g.DispRight = [System.Windows.Controls.StackPanel]::new()
+    [void]$grid.Children.Add($g.DispLeftCard); [void]$grid.Children.Add($g.DispRight)
+    [void]$g.SelList.Children.Add($grid)
+    if ($d.Tab -eq 'hand') { Add-GuiDispHand $g.DispRight $s } else { Add-GuiDispAuto $g.DispRight $s }
+    $busy = ([PCOptDisp.Trial]::State -eq 'busy')
+    $grid.IsEnabled = -not $busy; $grid.Opacity = $(if ($busy) { 0.55 } else { 1.0 })
+    Set-GuiDispLayout
+    Set-GuiDispCount
+    $g.SelScroll.ScrollToVerticalOffset($at)
+}
+
+function Set-GuiDispLayout {
+    $g = $script:Gui
+    if (-not $g.DispGrid) { return }
+    $w = $g.SelList.ActualWidth
+    if ($w -lt 60) { $w = [math]::Max(300.0, $g.SelectView.ActualWidth - 50) }
+    $c = $g.DispGrid.ColumnDefinitions
+    if ($w -ge 720) {
+        $c[0].Width = [System.Windows.GridLength]::new(38, [System.Windows.GridUnitType]::Star); $c[1].Width = [System.Windows.GridLength]::new(62, [System.Windows.GridUnitType]::Star)
+        [System.Windows.Controls.Grid]::SetColumn($g.DispRight, 1); [System.Windows.Controls.Grid]::SetRow($g.DispRight, 0); [System.Windows.Controls.Grid]::SetRow($g.DispLeftCard, 0)
+        $g.DispLeftCard.Margin = [System.Windows.Thickness]::new(0, 0, 14, 12)
+    } else {
+        # тесен прозорец: първо това, което се натиска
+        $c[0].Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star); $c[1].Width = [System.Windows.GridLength]::new(0)
+        [System.Windows.Controls.Grid]::SetColumn($g.DispRight, 0); [System.Windows.Controls.Grid]::SetRow($g.DispRight, 0); [System.Windows.Controls.Grid]::SetRow($g.DispLeftCard, 1)
+        $g.DispLeftCard.Margin = [System.Windows.Thickness]::new(0, 0, 0, 12)
+    }
+}
+
+function Update-GuiDispMetrics {
+    $g = $script:Gui; $p = $g.Palette; $s = Get-GuiDispScreen; $n = $s.Now
+    $m = @(, @(('{0} × {1}' -f $n.W, $n.H), 'сега', ('{0} Hz' -f $n.Hz)))
+    $kind = 'външен монитор'; if ($s.Inner) { $kind = 'вграден екран' }; if ($s.Inch -gt 0) { $kind += (', {0:N1} инча' -f $s.Inch) }
+    $m += , @(('{0} × {1}' -f $s.NatW, $s.NatH), $(if ($s.Known) { 'истинската резолюция' } else { 'най-голямата предложена' }), $kind)
+    if ($n.Dpi -gt 0) { $m += , @(('{0} %' -f $n.Dpi), 'Мащаб', ('препоръчан: {0} %' -f $n.DpiRec)) }
+    $ic = [PCOptDisp.Trial]::Icons
+    if ($ic -gt 0) { $m += , @([string]$ic, 'Икони на работния плот', $(if ($ic -eq 48) { 'стандартният размер' } else { 'стандартното е 48' })) }
+    $g.SelMetrics.Children.Clear()
+    foreach ($x in $m) {
+        $sp = [System.Windows.Controls.StackPanel]::new(); $sp.Margin = [System.Windows.Thickness]::new(0, 0, 18, 0)
+        $v = New-GuiText ([string]$x[0]) 21 $p.TEXT 'Normal' 0; $v.FontFamily = $g.Window.FindResource('Num')
+        [void]$sp.Children.Add($v); [void]$sp.Children.Add((New-GuiText ([string]$x[1]) 13 $p.TEXT 'Normal' 1))
+        [void]$sp.Children.Add((New-GuiText ([string]$x[2]) 12 $p.MUTED 'Normal' 0))
+        [void]$g.SelMetrics.Children.Add($sp)
+    }
+    $g.SelMetricCount = $m.Count
+    $mc = $m.Count
+    if ($g.SelectView.ActualWidth -gt 0) { $mc = [int][math]::Max(1, [math]::Min($mc, [math]::Floor($g.SelectView.ActualWidth / 175))) }
+    $g.SelMetrics.Rows = 0; $g.SelMetrics.Columns = $mc
+    $g.SelStrip.Visibility = $(if ($g.SelTight) { 'Collapsed' } else { 'Visible' })
+}
+
+function New-GuiDispProof {
+    # Проба с очи: кръг и квадрат, които на разтеглен екран личат веднага
+    param($Scr)
+    $g = $script:Gui; $p = $g.Palette; $v = Get-DisplayVerdict $Scr $g.SelData.Card
+    $c = New-GuiColorCard; $c.VerticalAlignment = 'Top'; $sp = $c.Child
+    $dp = [System.Windows.Controls.DockPanel]::new()
+    $t = New-GuiIconTile $(if ($v.Kind -eq 'ok') { 0xE73E } else { 0xE7BA }) 34; $t.Margin = [System.Windows.Thickness]::new(0, 1, 11, 0); $t.VerticalAlignment = 'Top'; [System.Windows.Controls.DockPanel]::SetDock($t, 'Left'); [void]$dp.Children.Add($t)
+    $x = [System.Windows.Controls.StackPanel]::new()
+    [void]$x.Children.Add((New-GuiText $v.Title 15.5 $p.TEXT 'SemiBold' 0)); [void]$x.Children.Add((New-GuiText $v.Text 13 $p.MUTED 'Normal' 2))
+    [void]$dp.Children.Add($x); [void]$sp.Children.Add($dp)
+    if ($v.Driver) {
+        [void]$sp.Children.Add((New-GuiText $v.Driver 13 $p.ERR 'Normal' 8))
+        $b = New-GuiMiniButton 'Провери драйверите' 'scan' { Start-GuiNext ([string]$this.Tag) }; $b.HorizontalAlignment = 'Left'; $b.Margin = [System.Windows.Thickness]::new(0, 8, 0, 0); [void]$sp.Children.Add($b)
+    }
+    $wp = [System.Windows.Controls.WrapPanel]::new(); $wp.Margin = [System.Windows.Thickness]::new(0, 14, 0, 0); $wp.HorizontalAlignment = 'Center'
+    foreach ($round in $true, $false) {
+        $e = [System.Windows.Controls.Border]::new(); $e.Width = 104; $e.Height = 104; $e.Margin = [System.Windows.Thickness]::new(8, 0, 8, 8); $e.SnapsToDevicePixels = $true
+        $e.BorderThickness = [System.Windows.Thickness]::new(3); $e.BorderBrush = New-GuiBrush $p.TEXT; $e.CornerRadius = [System.Windows.CornerRadius]::new($(if ($round) { 52 } else { 0 }))
+        $q = [System.Windows.Controls.Grid]::new()
+        foreach ($h in $true, $false) { $l = [System.Windows.Controls.Border]::new(); $l.Background = New-GuiBrush $p.LINE; if ($h) { $l.Height = 1 } else { $l.Width = 1 }; [void]$q.Children.Add($l) }
+        $e.Child = $q; [void]$wp.Children.Add($e)
+    }
+    [void]$sp.Children.Add($wp)
+    [void]$sp.Children.Add((New-GuiText 'Кръгът трябва да е точно кръгъл, а квадратът - с равни страни. Ако се съмняваш, допри лист хартия и ги сравни.' 12.5 $p.MUTED 'Normal' 4))
+    [void]$sp.Children.Add((New-GuiText 'Така изглежда дребният текст.' 11 $p.TEXT 'Normal' 10))
+    [void]$sp.Children.Add((New-GuiText 'А така - обикновеният. Краищата на буквите трябва да са остри.' 14 $p.TEXT 'Normal' 2))
+    return $c
+}
+
+function Add-GuiDispAuto {
+    param($Panel, $Scr)
+    $g = $script:Gui; $p = $g.Palette; $d = $g.SelData; $n = $Scr.Now; $b = $Scr.Best
+    [void]$Panel.Children.Add((New-GuiText '1. Избери как да изглежда' 16 $p.TEXT 'SemiBold' 0))
+    $t = New-GuiText 'Резолюцията, честотата и мащабът се нагласят наведнъж. 15 секунди е проба - остава само ако натиснеш „Запази“.' 13 $p.MUTED 'Normal' 1; $t.Margin = [System.Windows.Thickness]::new(0, 1, 0, 8); [void]$Panel.Children.Add($t)
+    if (-not $b) {
+        [void]$Panel.Children.Add((New-GuiText 'Видеокартата не предлага нито една резолюция с формата на този екран, затова оттук не може да се оправи - виж бележката за драйвера.' 13.5 $p.TEXT 'Normal' 4))
+    } else {
+        $res = ('{0} × {1}' -f $b.W, $b.H)
+        $rec = [int]$n.DpiRec; $sz = Get-DisplaySizeScale $Scr
+        $here = ($n.W -eq $b.W -and $n.H -eq $b.H)
+        # препоръчаният мащаб се знае само за резолюцията, която е включена в момента
+        $list = @(, @('best', 0xE73E, 'Точен образ (препоръчвам го)', 'Истинската резолюция и мащабът, който Windows препоръчва за този екран.', $rec, 0, 'препоръчаният мащаб'))
+        if ($rec -gt 0) {
+            $a = Get-DisplayStep $rec -1 $n.DpiMax; if ($a -or -not $here) { $list += , @('room', 0xE740, 'Повече място', 'Същият ясен образ, но всичко е една степен по-дребно и се побира повече.', $a, -1, 'една степен по-дребно') }
+            $a = Get-DisplayStep $rec 1 $n.DpiMax; if ($a -or -not $here) { $list += , @('big', 0xE8A3, 'По-едро и четливо', 'Същият ясен образ, а буквите, иконите и бутоните са една степен по-големи.', $a, 1, 'една степен по-едро') }
+            if ($sz -gt 0 -and ($sz -ne $rec -or -not $here)) { $list += , @('size', 0xE9A6, 'Според размера на екрана', ('{0:N1} инча - сметнато така, че буквите да са колкото на обикновен екран.' -f $Scr.Inch), $sz, 99, ('мащаб {0} %' -f $sz)) }
+        }
+        $g.DispAuto = @{}
+        foreach ($x in $list) {
+            $g.DispAuto[$x[0]] = @([int]$x[4], [int]$x[5])
+            $note = ('{0}, {1} Hz' -f $res, $b.Hz[0])
+            if ($rec -gt 0) { $note += $(if ($here) { ', мащаб {0} %' -f $x[4] } else { ', ' + $x[6] }) }
+            $c = New-GuiColorPick $x[1] $x[2] $x[3] $x[0] $note -Click { Select-GuiDispAuto ([string]$this.Tag) }
+            if ($here -and $n.Hz -eq $b.Hz[0] -and ($rec -eq 0 -or $n.Dpi -eq $x[4])) { $c.Style = $g.Window.FindResource('PickOn') }
+            [void]$Panel.Children.Add($c)
+        }
+        if ($n.Dpi -gt 0) { [void]$Panel.Children.Add((New-GuiText 'Някои програми сменят размера си чак след повторно пускане или ново влизане в Windows.' 12 $p.MUTED 'Normal' 0)) }
+    }
+    [void]$Panel.Children.Add((New-GuiText '2. Икони на работния плот' 16 $p.TEXT 'SemiBold' 12))
+    $t = New-GuiText 'Сменя се веднага и без проба. Други размери има в „Ръчно“.' 13 $p.MUTED 'Normal' 1; $t.Margin = [System.Windows.Thickness]::new(0, 1, 0, 8); [void]$Panel.Children.Add($t)
+    $c = New-GuiColorPick 0xE8A9 'Стандартни икони' 'Среден размер и обичайното разстояние между тях.' 'icons' (Get-GuiDispSpaceNote) -Click { Set-GuiDispIcons 48; Set-GuiDispSpace 100 }
+    if ([PCOptDisp.Trial]::Icons -eq 48 -and $d.Space.X -eq 100 -and $d.Space.Y -eq 100) { $c.Style = $g.Window.FindResource('PickOn') }
+    [void]$Panel.Children.Add($c)
+}
+
+function Get-GuiDispSpaceNote {
+    $d = $script:Gui.SelData
+    if ([PCOptDisp.Trial]::IconsBad) { return 'Windows не даде размерът да се смени оттук. Задръж Ctrl и завърти колелцето на мишката върху работния плот.' }
+    if ($d.SpaceNew) { return 'Новото разстояние ще се види след излизане и влизане в Windows.' }
+    if ($d.Space.X -ne 100 -or $d.Space.Y -ne 100) { return ('Сега разстоянието е {0} % на ширина и {1} % на височина от обичайното.' -f $d.Space.X, $d.Space.Y) }
+    return ''
+}
+
+function Select-GuiDispAuto {
+    param([string]$Tag)
+    $s = Get-GuiDispScreen; $b = $s.Best
+    if (-not $b -or [PCOptDisp.Trial]::State -eq 'busy') { return }
+    $how = 0
+    # ако и най-добрата не е истинската: поне да не се разтяга
+    if ($b.W -ne $s.NatW -and $s.Now.Scaling -eq 3) { $how = 4 }
+    $v = $script:Gui.DispAuto[$Tag]
+    Send-GuiDisp $s -W $b.W -H $b.H -Hz $b.Hz[0] -Scaling $how -Dpi $(if ($v[1] -eq 99) { $v[0] } else { 0 }) -Step $v[1]
+}
+
+function New-GuiDispChips {
+    # Ред с малки бутони: @(стойност, надпис), ...
+    param($List, [string]$Now, [scriptblock]$Click)
+    $g = $script:Gui
+    $wp = [System.Windows.Controls.WrapPanel]::new(); $wp.Margin = [System.Windows.Thickness]::new(0, 7, 0, 0)
+    foreach ($x in $List) {
+        $b = [System.Windows.Controls.Button]::new(); $b.Content = [string]$x[1]; $b.Tag = [string]$x[0]; $b.Margin = [System.Windows.Thickness]::new(0, 0, 7, 7)
+        $b.Style = $g.Window.FindResource($(if ([string]$x[0] -eq $Now) { 'ChipOn' } else { 'Chip' }))
+        $b.Add_Click($Click); [void]$wp.Children.Add($b)
+    }
+    return $wp
+}
+
+function Add-GuiDispHand {
+    param($Panel, $Scr)
+    $g = $script:Gui; $p = $g.Palette; $d = $g.SelData; $n = $Scr.Now
+    $free = { [PCOptDisp.Trial]::State -ne 'busy' }
+    $g.DispFree = $free
+    # резолюция
+    $c = New-GuiColorCard; [void]$Panel.Children.Add($c); $sp = $c.Child
+    [void]$sp.Children.Add((New-GuiText 'Резолюция' 15.5 $p.TEXT 'SemiBold' 0))
+    [void]$sp.Children.Add((New-GuiText 'Тези имат формата на твоя екран - нищо не се разтяга.' 13 $p.MUTED 'Normal' 1))
+    $pick = { if (& $script:Gui.DispFree) { $v = ([string]$this.Tag) -split 'x'; $s = Get-GuiDispScreen; $m = @($s.Modes | Where-Object { $_.W -eq [int]$v[0] -and $_.H -eq [int]$v[1] })[0]; if ($m) { Send-GuiDisp $s -W $m.W -H $m.H -Hz $m.Hz[0] } } }
+    $cur = ('{0}x{1}' -f $n.W, $n.H)
+    $lab = { param($m) @(('{0}x{1}' -f $m.W, $m.H), ('{0} × {1}{2}' -f $m.W, $m.H, $(if ($m.W -eq $Scr.NatW -and $m.H -eq $Scr.NatH) { ' - истинската' } else { '' }))) }
+    $same = @(); $other = @()
+    foreach ($m in $Scr.Modes) { if ($m.Same) { $same += , (& $lab $m) } else { $other += , (& $lab $m) } }
+    if ($same.Count -gt 0) { [void]$sp.Children.Add((New-GuiDispChips $same $cur $pick)) } else { [void]$sp.Children.Add((New-GuiText 'Видеокартата не предлага нито една такава.' 13.5 $p.TEXT 'Normal' 6)) }
+    if ($other.Count -gt 0) {
+        $b = New-GuiMiniButton $(if ($d.More) { 'Скрий останалите' } else { 'Покажи и останалите {0} (с друга форма)' -f $other.Count }) '' { $script:Gui.SelData.More = -not $script:Gui.SelData.More; Update-GuiDisp }
+        $b.HorizontalAlignment = 'Left'; [void]$sp.Children.Add($b)
+        if ($d.More) { [void]$sp.Children.Add((New-GuiDispChips $other $cur $pick)) }
+    }
+    # честота
+    $m = @($Scr.Modes | Where-Object { $_.W -eq $n.W -and $_.H -eq $n.H })[0]
+    if ($m -and $m.Hz.Count -gt 1) {
+        $c = New-GuiColorCard; [void]$Panel.Children.Add($c); $sp = $c.Child
+        [void]$sp.Children.Add((New-GuiText 'Честота' 15.5 $p.TEXT 'SemiBold' 0))
+        [void]$sp.Children.Add((New-GuiText 'Повече херца - по-плавно движение. По-малко - батерията на лаптопа държи повече.' 13 $p.MUTED 'Normal' 1))
+        [void]$sp.Children.Add((New-GuiDispChips @($m.Hz | ForEach-Object { , @($_, ('{0} Hz' -f $_)) }) ([string]$n.Hz) { if (& $script:Gui.DispFree) { $s = Get-GuiDispScreen; Send-GuiDisp $s -W $s.Now.W -H $s.Now.H -Hz ([int]$this.Tag) } }))
+    }
+    # мащаб
+    $c = New-GuiColorCard; [void]$Panel.Children.Add($c); $sp = $c.Child
+    [void]$sp.Children.Add((New-GuiText 'Мащаб на буквите, иконите и прозорците' 15.5 $p.TEXT 'SemiBold' 0))
+    if ($n.Dpi -gt 0) {
+        [void]$sp.Children.Add((New-GuiText 'Прави всичко по-едро или по-дребно, без да губи яснота. Това е правилният начин - не по-ниската резолюция.' 13 $p.MUTED 'Normal' 1))
+        [void]$sp.Children.Add((New-GuiDispChips @([PCOptDisp.Io]::Steps | Where-Object { $_ -le $n.DpiMax } | ForEach-Object { , @($_, ('{0} %{1}' -f $_, $(if ($_ -eq $n.DpiRec) { ' - препоръчан' } else { '' }))) }) ([string]$n.Dpi) { if (& $script:Gui.DispFree) { Send-GuiDisp (Get-GuiDispScreen) -Dpi ([int]$this.Tag) } }))
+    } else { [void]$sp.Children.Add((New-GuiText 'Windows не дава мащабът на този екран да се сменя оттук. Натисни „Екран“ най-долу.' 13 $p.MUTED 'Normal' 1)) }
+    # разтягане
+    $c = New-GuiColorCard; [void]$Panel.Children.Add($c); $sp = $c.Child
+    [void]$sp.Children.Add((New-GuiText 'Когато резолюцията е с друга форма (стари игри)' 15.5 $p.TEXT 'SemiBold' 0))
+    [void]$sp.Children.Add((New-GuiText 'Важи за избраната в момента резолюция. При истинската няма разлика.' 13 $p.MUTED 'Normal' 1))
+    [void]$sp.Children.Add((New-GuiDispChips @(@(4, 'Запази пропорциите'), @(3, 'Разтегни на целия екран'), @(2, 'По средата, без увеличаване')) ([string]$n.Scaling) { if (& $script:Gui.DispFree) { Send-GuiDisp (Get-GuiDispScreen) -Scaling ([int]$this.Tag) } }))
+    # икони
+    $c = New-GuiColorCard; [void]$Panel.Children.Add($c); $sp = $c.Child
+    [void]$sp.Children.Add((New-GuiText 'Икони на работния плот' 15.5 $p.TEXT 'SemiBold' 0))
+    [void]$sp.Children.Add((New-GuiText 'Размерът се сменя веднага. Може и направо: задръж Ctrl и завърти колелцето на мишката върху работния плот.' 13 $p.MUTED 'Normal' 1))
+    [void]$sp.Children.Add((New-GuiDispChips @(@(32, 'Малки'), @(48, 'Средни - стандартните'), @(64, 'По-големи'), @(96, 'Едри'), @(128, 'Много едри')) ([string][PCOptDisp.Trial]::Icons) { Set-GuiDispIcons ([int]$this.Tag) }))
+    [void]$sp.Children.Add((New-GuiText 'Разстояние между иконите' 14 $p.TEXT 'SemiBold' 5))
+    $sn = ''; if ($d.Space.X -eq $d.Space.Y) { $sn = [string]$d.Space.X }
+    [void]$sp.Children.Add((New-GuiDispChips @(@(80, 'По-сбити'), @(100, 'Стандартно'), @(130, 'По-раздалечени')) $sn { Set-GuiDispSpace ([int]$this.Tag) }))
+    $t = Get-GuiDispSpaceNote; if ($t) { [void]$sp.Children.Add((New-GuiText $t 12.5 $p.ACCENT 'Normal' 0)) }
+    # още от Windows
+    $c = New-GuiColorCard; [void]$Panel.Children.Add($c); $sp = $c.Child
+    [void]$sp.Children.Add((New-GuiText 'Още от Windows' 15.5 $p.TEXT 'SemiBold' 0))
+    [void]$sp.Children.Add((New-GuiDispChips @(@('ms-settings:easeofaccess-display', 'Само размер на текста'), @('cttune.exe', 'По-ясни букви (ClearType)'), @('ms-settings:display', 'Екран')) '' {
+                try { Start-Process -FilePath ([string]$this.Tag) } catch { [void](Show-GuiMessage -Text 'Windows не можа да отвори тази страница. Натисни Win+I и я потърси в „Система → Екран“.' -Icon 'Warning') } }))
+}
+
+function Set-GuiDispIcons {
+    param([int]$Size)
+    $d = $script:Gui.SelData; $now = [PCOptDisp.Trial]::Icons
+    if ($Size -eq $now) { return }
+    if ($d.Old.Icons -le 0 -and $now -gt 0) { $d.Old.Icons = $now }
+    if ($d.Old.Icons -eq $Size) { $d.Old.Icons = 0 }
+    Save-DisplayBackup $d.Old
+    Write-Log ('Екран: икони на работния плот {0} -> {1}' -f $now, $Size)
+    $d.Log.Add(('Икони на работния плот: размер {0}' -f $Size))
+    [PCOptDisp.Trial]::SetIcons($Size)
+}
+
+function Set-GuiDispSpace {
+    param([int]$V, [int]$Y = 0)
+    $d = $script:Gui.SelData; if ($Y -le 0) { $Y = $V }
+    if ($d.Space.X -eq $V -and $d.Space.Y -eq $Y) { return }
+    try {
+        Set-DisplaySpacing $V $Y
+        if ($d.Old.X -le 0) { $d.Old.X = $d.Space.X; $d.Old.Y = $d.Space.Y }
+        if ($d.Old.X -eq $V -and $d.Old.Y -eq $Y) { $d.Old.X = 0; $d.Old.Y = 0 }
+        Save-DisplayBackup $d.Old
+        Write-Log ('Екран: разстояние между иконите {0}/{1} -> {2}/{3} %' -f $d.Space.X, $d.Space.Y, $V, $Y)
+        $d.Space = @{ X = $V; Y = $Y }; $d.SpaceNew = $true
+        $d.Log.Add(('Разстояние между иконите: {0} % (вижда се след ново влизане в Windows)' -f $V))
+    } catch { $d.Warn = ('Разстоянието не се записа: ' + $_.Exception.Message) }
+    Update-GuiDisp
+}
+
+function Set-GuiDispCount {
+    # Лентата долу и броенето; на всяка секунда се сменя само това
+    $g = $script:Gui; $d = $g.SelData; $st = [PCOptDisp.Trial]::State; $l = [PCOptDisp.Trial]::Left
+    $try = ($st -eq 'try'); $busy = ($st -eq 'busy')
+    if ($g.DispCount) { $g.DispCount.Text = [string]$l }
+    $has = ($d.Old.Screens.Count -gt 0 -or $d.Old.Icons -gt 0 -or $d.Old.X -gt 0)
+    $n = 'Всяка смяна на резолюция и мащаб е проба: ако не я потвърдиш, се връща сама.'
+    if ($busy) { $t = 'Сменям... екранът може да примигне.' }
+    elseif ($try) { $t = ('Проба - връщам старото след {0} с' -f $l); $n = 'Натисни „Запази“, ако така е добре.' }
+    elseif ($d.Warn) { $t = [string]$d.Warn }
+    elseif ($d.Msg) { $t = [string]$d.Msg; if ($has) { $n = '„Върни както беше“ връща всичко отпреди първата промяна.' } }
+    else { $t = [string](Get-DisplayVerdict (Get-GuiDispScreen) $d.Card).Title }
+    $g.SelCount.Text = $t; $g.SelNote.Text = $n
+    $g.DispBar.old.Visibility = $(if ($has -and -not $try) { 'Visible' } else { 'Collapsed' }); $g.DispBar.old.IsEnabled = -not $busy
+    $g.DispBar.done.Visibility = $(if ($try) { 'Collapsed' } else { 'Visible' }); $g.DispBar.done.IsEnabled = -not $busy
+    $g.DispBar.undo.Visibility = $(if ($try) { 'Visible' } else { 'Collapsed' }); $g.DispBar.undo.Content = ('Върни ({0})' -f $l)
+    $g.DispBar.keep.Visibility = $(if ($try) { 'Visible' } else { 'Collapsed' })
+}
+
+function Invoke-GuiDispBar {
+    param([string]$Tag)
+    $g = $script:Gui; $d = $g.SelData
+    if ($g.Busy) { return }
+    if ($Tag -eq 'keep') { [PCOptDisp.Trial]::Keep(); return }
+    if ($Tag -eq 'undo') { [PCOptDisp.Trial]::Back(); return }
+    if ($Tag -eq 'done') { Submit-GuiSelection 'done'; return }
+    # всичко отпреди първата промяна
+    if ($d.Old.Icons -gt 0) { Set-GuiDispIcons $d.Old.Icons }
+    if ($d.Old.X -gt 0) { Set-GuiDispSpace $d.Old.X $d.Old.Y }
+    foreach ($s in $d.Screens) {
+        $o = $d.Old.Screens[$s.Id]
+        if ($o) { Send-GuiDisp $s -W $o.W -H $o.H -Hz $o.Hz -Scaling $o.Scaling -Dpi $o.Dpi; $d.Back = $true }
+    }
+    if (-not $d.Back) { $d.Msg = 'Върнато е както беше.'; Update-GuiDisp }
+}
+
 function Set-GuiColorScreen {
     # Друг монитор: прозорецът отива на него - иначе настройваш един екран, а гледаш друг
     param([int]$Index)
@@ -15750,7 +16516,7 @@ function Set-GuiColorPicture {
 
 function New-GuiColorPick {
     # Плочка за избор: икона, име и едно изречение
-    param([int]$Icon, [string]$Name, [string]$Desc, [string]$Tag, [string]$Note = '', [switch]$Drop)
+    param([int]$Icon, [string]$Name, [string]$Desc, [string]$Tag, [string]$Note = '', [switch]$Drop, [scriptblock]$Click)
     $g = $script:Gui; $p = $g.Palette
     $b = [System.Windows.Controls.Button]::new(); $b.Tag = $Tag; $b.Style = $g.Window.FindResource('Pick'); $b.Margin = [System.Windows.Thickness]::new(0, 0, 8, 8)
     $dp = [System.Windows.Controls.DockPanel]::new()
@@ -15766,7 +16532,7 @@ function New-GuiColorPick {
     [void]$dp.Children.Add($sp)
     $b.Content = $dp
     [System.Windows.Automation.AutomationProperties]::SetName($b, $Name)
-    $b.Add_Click({ Select-GuiColorPick ([string]$this.Tag) })
+    if ($Click) { $b.Add_Click($Click) } else { $b.Add_Click({ Select-GuiColorPick ([string]$this.Tag) }) }
     $g.ColorPicks += $b
     return $b
 }
@@ -18833,6 +19599,491 @@ function Sync-ScreenColors {
 }
 
 # ============================================================================
+#  ЕКРАН: резолюция, мащаб и икони на работния плот
+#  Сравнява сегашното с истинските точки на екрана (от данните на самия монитор). Всяка промяна е
+#  проба: ако никой не я потвърди за 15 секунди, сама се връща.
+# ============================================================================
+$script:DisplayFile = Join-Path $script:AppDir 'display.json'    # какво е било преди първата промяна
+$script:DisplayCode = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+namespace PCOptDisp {
+public class Mode { public int W; public int H; public int Hz; }
+// Rot: 0/2 - хоризонтално, 1/3 - завъртян. Scaling: 1 без промяна, 2 по средата, 3 разтеглено, 4 със запазени пропорции, 128 както реши драйверът. Dpi*: в проценти, 0 = Windows не казва
+public class Scr { public string Dev = ""; public string Id = ""; public string Name = ""; public bool Inner; public bool Main; public bool Twin; public int X; public int Y; public int W; public int H; public int Hz; public int Rot; public int Scaling; public int PrefW; public int PrefH; public int Dpi; public int DpiRec; public int DpiMax; }
+// какво се иска; 0 = остави както е
+public class Want { public string Dev = ""; public string Name = ""; public int W; public int H; public int Hz; public int Scaling; public int Dpi; public int Step = 99; }   // Step: мащабът спрямо препоръчания за новата резолюция (0 = точно той)
+
+[ComImport, Guid("85CB6900-4D95-11CF-960C-0080C7F4EE85"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+interface IShellWins {
+    [DispId(0x60020000)] int Count { get; }
+    [return: MarshalAs(UnmanagedType.IDispatch)] object Item(object index);
+    [return: MarshalAs(UnmanagedType.IUnknown)] object NewEnum();
+    int Register([MarshalAs(UnmanagedType.IDispatch)] object d, int hwnd, int cls);
+    int RegisterPending(int thread, ref object loc, ref object root, int cls);
+    void Revoke(int cookie); void OnNavigate(int cookie, ref object loc); void OnActivated(int cookie, bool on);
+    [return: MarshalAs(UnmanagedType.IDispatch)] object FindWindowSW(ref object loc, ref object root, int cls, out int hwnd, int options);
+}
+[ComImport, Guid("6D5140C1-7436-11CE-8034-00AA006009FA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IServProv { [PreserveSig] int QueryService(ref Guid svc, ref Guid iid, out IntPtr o); }
+[ComImport, Guid("000214E2-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IShBrowser {
+    void GetWindow(out IntPtr h); void ContextSensitiveHelp(bool b);
+    void m1(); void m2(); void m3(); void m4(); void m5(); void m6(); void m7(); void m8(); void m9(); void m10();
+    [PreserveSig] int QueryActiveShellView([MarshalAs(UnmanagedType.IUnknown)] out object v);
+}
+[ComImport, Guid("1AF3A467-214F-4298-908E-06B03E0B39F9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IFolderView2 {
+    void a1(); void a2(); void a3(); void a4(); void a5(); void a6(); void a7(); void a8(); void a9(); void a10(); void a11(); void a12(); void a13(); void a14();
+    void b1(); void b2(); void b3(); void b4(); void b5(); void b6(); void b7(); void b8(); void b9(); void b10(); void b11(); void b12(); void b13(); void b14(); void b15(); void b16(); void b17(); void b18();
+    [PreserveSig] int SetViewModeAndIconSize(int mode, int size);
+    [PreserveSig] int GetViewModeAndIconSize(out int mode, out int size);
+}
+
+// Всичко, което пипа екрана, минава оттук (тестовете го сменят със свое)
+public class Io {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsExW(string dev, int mode, [In, Out] byte[] dm, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsExW(string dev, [In] byte[] dm, IntPtr hwnd, uint flags, IntPtr p);
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint np, [Out] byte[] paths, ref uint nm, [Out] byte[] modes, IntPtr topo);
+    [DllImport("user32.dll")] static extern int SetDisplayConfig(uint np, [In] byte[] paths, uint nm, [In] byte[] modes, uint flags);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo([In, Out] byte[] req);
+    [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo([In] byte[] req);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct DISPDEV { public int cb; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString; public int StateFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey; }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevicesW(string dev, uint n, ref DISPDEV d, uint flags);
+    public static readonly int[] Steps = new int[] { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
+
+    static string Str(byte[] b, int at, int chars) { string s = Encoding.Unicode.GetString(b, at, chars * 2); int z = s.IndexOf('\0'); return z >= 0 ? s.Substring(0, z) : s; }
+    static string ShortId(string p) { if (string.IsNullOrEmpty(p)) { return ""; } string s = p; if (s.StartsWith("\\\\?\\")) { s = s.Substring(4); } int g = s.IndexOf("#{"); if (g > 0) { s = s.Substring(0, g); } return s.Replace("|", "").ToUpperInvariant(); }
+    static byte[] Dm() { byte[] d = new byte[220]; d[68] = 220; return d; }
+    static int I(byte[] b, int at) { return BitConverter.ToInt32(b, at); }
+    static void P(byte[] b, int at, int v) { BitConverter.GetBytes(v).CopyTo(b, at); }
+    static bool Query(out byte[] pb, out uint np, out byte[] mb, out uint nm) {
+        pb = null; mb = null; np = 0; nm = 0;
+        for (int t = 0; t < 3; t++) {
+            if (GetDisplayConfigBufferSizes(2, out np, out nm) != 0 || np == 0) { return false; }
+            pb = new byte[np * 72]; mb = new byte[nm * 64];
+            int r = QueryDisplayConfig(2, ref np, pb, ref nm, mb, IntPtr.Zero);
+            if (r == 0) { return true; }
+            if (r != 122) { return false; }
+        }
+        return false;
+    }
+    static byte[] Req(int type, int size, byte[] path, int at) { byte[] q = new byte[size]; P(q, 0, type); P(q, 4, size); Array.Copy(path, at, q, 8, 12); return q; }
+    static string DevOf(byte[] pb, int o) { byte[] q = Req(1, 84, pb, o); return DisplayConfigGetDeviceInfo(q) == 0 ? Str(q, 20, 32) : ""; }
+
+    public virtual List<Scr> Read() {
+        List<Scr> l = new List<Scr>(); Dictionary<string, Scr> by = new Dictionary<string, Scr>(StringComparer.OrdinalIgnoreCase);
+        for (uint i = 0; i < 64; i++) {
+            DISPDEV d = new DISPDEV(); d.cb = Marshal.SizeOf(typeof(DISPDEV));
+            if (!EnumDisplayDevicesW(null, i, ref d, 0)) { break; }
+            if ((d.StateFlags & 1) == 0 || (d.StateFlags & 8) != 0) { continue; }
+            byte[] m = Dm(); if (!EnumDisplaySettingsExW(d.DeviceName, -1, m, 0)) { continue; }
+            Scr s = new Scr(); s.Dev = d.DeviceName; s.Main = (d.StateFlags & 4) != 0;
+            s.X = I(m, 76); s.Y = I(m, 80); s.Rot = I(m, 84) & 3; s.W = I(m, 172); s.H = I(m, 176); s.Hz = I(m, 184);
+            l.Add(s); by[s.Dev] = s;
+        }
+        try {
+            byte[] pb, mb; uint np, nm;
+            if (Query(out pb, out np, out mb, out nm)) {
+                for (int i = 0; i < np; i++) {
+                    int o = i * 72; Scr s; if (!by.TryGetValue(DevOf(pb, o), out s)) { continue; }
+                    if (s.Id != "") { s.Twin = true; continue; }
+                    byte[] t = Req(2, 420, pb, o + 20);
+                    if (DisplayConfigGetDeviceInfo(t) == 0) { uint tech = BitConverter.ToUInt32(t, 24); s.Inner = (tech == 0x80000000 || tech == 6 || tech == 11 || tech == 13); s.Name = Str(t, 36, 64).Trim(); s.Id = ShortId(Str(t, 164, 128)); }
+                    s.Scaling = I(pb, o + 44);
+                    byte[] f = Req(3, 80, pb, o + 20); if (DisplayConfigGetDeviceInfo(f) == 0) { s.PrefW = I(f, 20); s.PrefH = I(f, 24); }
+                    byte[] z = Req(-3, 32, pb, o);
+                    if (DisplayConfigGetDeviceInfo(z) == 0) {
+                        int lo = I(z, 20), cur = I(z, 24), hi = I(z, 28); int rec = Math.Abs(lo);
+                        if (cur < lo) { cur = lo; } else if (cur > hi) { cur = hi; }
+                        if (rec + hi >= 0 && rec < Steps.Length && rec + cur >= 0 && rec + cur < Steps.Length) { s.DpiRec = Steps[rec]; s.Dpi = Steps[rec + cur]; s.DpiMax = Steps[Math.Min(Steps.Length - 1, rec + hi)]; }
+                    }
+                }
+            }
+        } catch { }
+        foreach (Scr s in l) {
+            if (s.Id != "") { continue; }
+            try { DISPDEV d = new DISPDEV(); d.cb = Marshal.SizeOf(typeof(DISPDEV)); if (EnumDisplayDevicesW(s.Dev, 0, ref d, 1)) { s.Id = ShortId(d.DeviceID); if (s.Name == "") { s.Name = d.DeviceString; } } } catch { }
+            if (s.Id == "") { s.Id = s.Dev.Replace("\\", "").Replace(".", ""); }
+        }
+        return l;
+    }
+    public virtual List<Mode> Modes(string dev) {
+        List<Mode> l = new List<Mode>(); Dictionary<string, bool> seen = new Dictionary<string, bool>();
+        for (int i = 0; i < 4000; i++) {
+            byte[] m = Dm(); if (!EnumDisplaySettingsExW(dev, i, m, 0)) { break; }
+            if (I(m, 168) != 32 || (I(m, 180) & 2) != 0) { continue; }
+            Mode x = new Mode(); x.W = I(m, 172); x.H = I(m, 176); x.Hz = I(m, 184);
+            if (Math.Min(x.W, x.H) < 600 || Math.Max(x.W, x.H) < 800) { continue; }
+            string k = x.W + "x" + x.H + "@" + x.Hz; if (seen.ContainsKey(k)) { continue; }
+            seen[k] = true; l.Add(x);
+        }
+        return l;
+    }
+    static string Why(int r) {
+        if (r == 1) { return "Windows иска рестарт, за да смени резолюцията"; }
+        if (r == -2) { return "Видеокартата не поддържа тази резолюция"; }
+        return "Видеокартата отказа тази резолюция (код " + r + ")";
+    }
+    // save = false: важи до потвърждаване; ако нещо се обърка, рестартът връща старото
+    public virtual string SetMode(string dev, int w, int h, int hz, bool save) {
+        byte[] m = Dm(); if (!EnumDisplaySettingsExW(dev, -1, m, 0)) { return "Windows не дава данни за този екран"; }
+        int f = 0x40000 | 0x80000 | 0x100000 | 0x400000;
+        P(m, 72, f); P(m, 168, 32); P(m, 172, w); P(m, 176, h); if (hz > 0) { P(m, 184, hz); }
+        int r = ChangeDisplaySettingsExW(dev, m, IntPtr.Zero, 2, IntPtr.Zero);
+        if (r != 0) { P(m, 72, f & ~0x400000); r = ChangeDisplaySettingsExW(dev, m, IntPtr.Zero, 2, IntPtr.Zero); }
+        if (r != 0) { return Why(r); }
+        r = ChangeDisplaySettingsExW(dev, m, IntPtr.Zero, save ? 1u : 0u, IntPtr.Zero);
+        return r == 0 ? "" : Why(r);
+    }
+    // връща каквото Windows има записано
+    public virtual void Reset(string dev) { ChangeDisplaySettingsExW(dev, null, IntPtr.Zero, 0, IntPtr.Zero); }
+    public virtual string SetScaling(string dev, int how, bool save) {
+        byte[] pb, mb; uint np, nm; if (!Query(out pb, out np, out mb, out nm)) { return "Windows не дава да се смени разтягането"; }
+        bool hit = false;
+        for (int i = 0; i < np; i++) { if (string.Equals(DevOf(pb, i * 72), dev, StringComparison.OrdinalIgnoreCase)) { P(pb, i * 72 + 44, how); hit = true; } }
+        if (!hit) { return "Екранът не е намерен"; }
+        int r = SetDisplayConfig(np, pb, nm, mb, 0x80u | 0x20u | 0x400u | (save ? 0x200u : 0u));
+        return r == 0 ? "" : "Драйверът не приема този начин на показване (код " + r + ")";
+    }
+    public virtual string SetDpi(string dev, int pct) {
+        byte[] pb, mb; uint np, nm; if (!Query(out pb, out np, out mb, out nm)) { return "Windows не дава да се смени мащабът"; }
+        for (int i = 0; i < np; i++) {
+            int o = i * 72; if (!string.Equals(DevOf(pb, o), dev, StringComparison.OrdinalIgnoreCase)) { continue; }
+            byte[] z = Req(-3, 32, pb, o); if (DisplayConfigGetDeviceInfo(z) != 0) { break; }
+            int rec = Math.Abs(I(z, 20)), k = 0; for (int j = 0; j < Steps.Length; j++) { if (Steps[j] <= pct) { k = j; } }
+            int rel = Math.Max(I(z, 20), Math.Min(I(z, 28), k - rec));
+            byte[] q = Req(-4, 24, pb, o); P(q, 20, rel);
+            return DisplayConfigSetDeviceInfo(q) == 0 ? "" : "Windows не прие този мащаб";
+        }
+        return "Windows не дава да се смени мащабът";
+    }
+    // Иконите на работния плот - през самия Explorer, затова се вижда веднага. Работи само от STA нишка.
+    static object View() {
+        object o = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39")));
+        object loc = 0, root = null; int h; object d = ((IShellWins)o).FindWindowSW(ref loc, ref root, 8, out h, 1);
+        if (d == null) { return null; }
+        Guid svc = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"), iid = new Guid("000214E2-0000-0000-C000-000000000046"); IntPtr p;
+        if (((IServProv)d).QueryService(ref svc, ref iid, out p) != 0 || p == IntPtr.Zero) { return null; }
+        object b = Marshal.GetObjectForIUnknown(p); Marshal.Release(p); object v;
+        return ((IShBrowser)b).QueryActiveShellView(out v) == 0 ? v : null;
+    }
+    public virtual int GetIcons() { try { int m, n; IFolderView2 v = View() as IFolderView2; return v != null && v.GetViewModeAndIconSize(out m, out n) == 0 ? n : 0; } catch { return 0; } }
+    public virtual bool SetIcons(int size) { try { IFolderView2 v = View() as IFolderView2; return v != null && v.SetViewModeAndIconSize(1, size) == 0; } catch { return false; } }
+}
+
+// Прозорецът да се побира на екрана и след смяната
+public static class Win {
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int L; public int T; public int R; public int B; }
+    [StructLayout(LayoutKind.Sequential)] struct INFO { public int cb; public RECT m; public RECT w; public uint f; }
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint f);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfoW(IntPtr m, ref INFO i);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr z, int x, int y, int w, int hh, uint f);
+    public static int[] Area(IntPtr h) { INFO i = new INFO(); i.cb = Marshal.SizeOf(typeof(INFO)); if (!GetMonitorInfoW(MonitorFromWindow(h, 2), ref i)) { return null; } return new int[] { i.w.L, i.w.T, i.w.R - i.w.L, i.w.B - i.w.T }; }
+    public static bool Fit(IntPtr h) {
+        RECT r; int[] a = Area(h); if (a == null || !GetWindowRect(h, out r)) { return false; }
+        int w = Math.Min(r.R - r.L, a[2]), hh = Math.Min(r.B - r.T, a[3]);
+        int x = Math.Max(a[0], Math.Min(r.L, a[0] + a[2] - w)), y = Math.Max(a[1], Math.Min(r.T, a[1] + a[3] - hh));
+        if (x == r.L && y == r.T && w == r.R - r.L && hh == r.B - r.T) { return false; }
+        return SetWindowPos(h, IntPtr.Zero, x, y, w, hh, 0x14);
+    }
+}
+
+// Пробата: сменя, брои назад и сам връща старото, ако никой не потвърди - дори прозорецът да не се вижда
+public static class Trial {
+    public static Io Hw = new Io();
+    public static volatile string State = "";   // "" | busy | try
+    public static volatile string Kind = "";    // как завърши: kept | back | late | bad | same
+    public static volatile string Msg = ""; public static volatile string Note = ""; public static volatile int Left; public static volatile int Seq; public static volatile int Icons = -1; public static volatile bool IconsBad; public static int Total = 15;
+    public static volatile List<Scr> Now;
+    static readonly object gate = new object(); static readonly AutoResetEvent ev = new AutoResetEvent(false); static readonly Queue<Want> next = new Queue<Want>(); static int ask; static int icon; static bool readIcon, stop, hooked; static Thread th;
+    static Dictionary<string, Scr> first = new Dictionary<string, Scr>();
+
+    public static void Start() {
+        lock (gate) {
+            if (th != null) { return; }
+            if (!hooked) { hooked = true; AppDomain.CurrentDomain.ProcessExit += delegate { Stop(); }; }
+            State = ""; Kind = ""; Msg = ""; Note = ""; Icons = -1; IconsBad = false; stop = false; next.Clear(); ask = 0; icon = 0; readIcon = true; first.Clear(); Now = Hw.Read(); Seq++;
+            Thread t = new Thread(Loop); t.IsBackground = true; t.Name = "PCO display"; t.SetApartmentState(ApartmentState.STA); t.Start(); th = t; ev.Set();
+        }
+    }
+    public static void Begin(Want w) { lock (gate) { if (th == null) { return; } next.Enqueue(w); ask = 0; State = "busy"; Seq++; } ev.Set(); }
+    public static void Keep() { lock (gate) { ask = 1; } ev.Set(); }
+    public static void Back() { lock (gate) { ask = 2; } ev.Set(); }
+    public static void SetIcons(int size) { lock (gate) { icon = size; } ev.Set(); }
+    // при затваряне: непотвърденото се връща
+    public static void Stop() { Thread t; lock (gate) { t = th; stop = true; } if (t == null) { return; } ev.Set(); if (t != Thread.CurrentThread) { t.Join(9000); } }
+
+    static Scr Find(string dev) { foreach (Scr s in Hw.Read()) { if (string.Equals(s.Dev, dev, StringComparison.OrdinalIgnoreCase)) { return s; } } return null; }
+    static void End(string kind, string msg) { Now = Hw.Read(); first.Clear(); Kind = kind; Msg = msg; Left = 0; lock (gate) { if (next.Count == 0) { State = ""; } } Seq++; }
+    static void Restore() {
+        foreach (KeyValuePair<string, Scr> k in first) {
+            try {
+                Scr a = k.Value, b = Find(k.Key); if (b == null) { continue; }
+                if (b.W != a.W || b.H != a.H || b.Hz != a.Hz) { if (Hw.SetMode(k.Key, a.W, a.H, a.Hz, false) != "") { Hw.Reset(k.Key); } Settle(k.Key, a.W, a.H); b = Find(k.Key) ?? b; }
+                if (a.Scaling > 0 && b.Scaling != a.Scaling) { Hw.SetScaling(k.Key, a.Scaling, false); b = Find(k.Key) ?? b; }
+                if (a.Dpi > 0 && b.Dpi != a.Dpi) { Hw.SetDpi(k.Key, a.Dpi); }
+            } catch { }
+        }
+    }
+    public static int Pause = 150;
+    static void Settle(string dev, int w, int h) { for (int i = 0; i < 20; i++) { Scr s = Find(dev); if (s != null && s.W == w && s.H == h) { break; } Thread.Sleep(Pause); } Thread.Sleep(Pause); }
+    // "" = нищо не се е сменило, "ok" = има промяна; иначе - защо не става
+    static string Apply(Want w) {
+        Scr b = Find(w.Dev); if (b == null) { return "Екранът вече не е включен"; }
+        if (!first.ContainsKey(w.Dev)) { first[w.Dev] = b; }
+        bool did = false; string note = "";
+        int W = w.W > 0 ? w.W : b.W, H = w.H > 0 ? w.H : b.H, Hz = w.Hz > 0 ? w.Hz : b.Hz;
+        if (W != b.W || H != b.H || Hz != b.Hz) {
+            string e = Hw.SetMode(w.Dev, W, H, Hz, false); if (e != "") { return e; }
+            Settle(w.Dev, W, H); Scr c = Find(w.Dev); if (c == null || c.W != W || c.H != H) { return "Екранът не премина на " + W + " × " + H; }
+            did = c.W != b.W || c.H != b.H || c.Hz != b.Hz; b = c;
+        }
+        if (w.Scaling > 0 && w.Scaling != b.Scaling) {
+            string e = Hw.SetScaling(w.Dev, w.Scaling, false); Thread.Sleep(Pause); Scr c = Find(w.Dev) ?? b;
+            if (e != "" || c.Scaling == b.Scaling) { note = "Драйверът не прие този начин на показване. Смени го от програмата на видеокартата (Intel, NVIDIA или AMD), раздел „Дисплей“."; } else { did = true; }
+            b = c;
+        }
+        // препоръчаният мащаб е различен за всяка резолюция, затова се смята чак след смяната ѝ
+        if (w.Step != 99 && b.DpiRec > 0) { int k = Array.IndexOf(Io.Steps, b.DpiRec) + w.Step; k = Math.Max(0, Math.Min(Io.Steps.Length - 1, k)); w.Dpi = Math.Min(Io.Steps[k], b.DpiMax); }
+        if (w.Dpi > 0 && b.Dpi > 0 && w.Dpi != b.Dpi) {
+            string e = Hw.SetDpi(w.Dev, w.Dpi); Thread.Sleep(Pause); Scr c = Find(w.Dev) ?? b;
+            if (e != "" || c.Dpi == b.Dpi) { note = (note + " Мащабът не се смени. Смени го от „Настройки → Система → Екран“.").Trim(); } else { did = true; }
+        }
+        Note = note;
+        return did ? "ok" : (note != "" ? note : "");
+    }
+    static void Loop() {
+        Stopwatch left = new Stopwatch();
+        while (true) {
+            ev.WaitOne(200); Want w; int a, ic; bool ri, bye;
+            lock (gate) { w = next.Count > 0 ? next.Dequeue() : null; a = ask; ask = 0; ic = icon; icon = 0; ri = readIcon; readIcon = false; bye = stop; }
+            try {
+                if (bye) { if (first.Count > 0) { Restore(); End("back", ""); } lock (gate) { th = null; State = ""; } return; }
+                if (w != null) {
+                    Note = ""; string r = Apply(w);
+                    if (r == "ok") { Now = Hw.Read(); left.Restart(); Left = Total; lock (gate) { if (next.Count == 0) { State = "try"; } } Seq++; }
+                    else if (r == "") { if (Changed()) { left.Restart(); Left = Total; lock (gate) { if (next.Count == 0) { State = "try"; } } Seq++; } else { End("same", "Вече е така - нямаше какво да се сменя."); } }
+                    else { Restore(); End("bad", r); }
+                    continue;
+                }
+                if (State == "try") {
+                    int n = Total - (int)left.Elapsed.TotalSeconds; if (n != Left) { Left = Math.Max(0, n); }
+                    if (a == 1) { State = "busy"; Seq++; string e = Save(); End("kept", e == "" ? "Запазено - остава и след рестарт." : e); }
+                    else if (a == 2) { State = "busy"; Seq++; Restore(); End("back", "Върнато е както беше."); }
+                    else if (n <= 0) { State = "busy"; Seq++; Restore(); End("late", "Никой не потвърди за " + Total + " секунди, затова е върнато както беше."); }
+                }
+                if (ic > 0) { IconsBad = !Hw.SetIcons(ic); ri = true; }
+                if (ri) { Icons = Hw.GetIcons(); Seq++; }
+            } catch (Exception x) { try { Restore(); } catch { } End("bad", x.Message); }
+        }
+    }
+    static bool Changed() { foreach (KeyValuePair<string, Scr> k in first) { Scr b = Find(k.Key), a = k.Value; if (b != null && (a.W != b.W || a.H != b.H || a.Hz != b.Hz || a.Dpi != b.Dpi || a.Scaling != b.Scaling)) { return true; } } return false; }
+    static string Save() {
+        string err = "";
+        foreach (KeyValuePair<string, Scr> k in first) {
+            Scr b = Find(k.Key), a = k.Value; if (b == null) { continue; }
+            if (a.W != b.W || a.H != b.H || a.Hz != b.Hz) { string e = Hw.SetMode(k.Key, b.W, b.H, b.Hz, true); if (e != "") { err = "Важи сега, но Windows не го записа - след рестарт може да се върне старото."; } }
+            if (a.Scaling != b.Scaling) { Hw.SetScaling(k.Key, b.Scaling, true); }
+        }
+        return err;
+    }
+}
+}
+'@
+
+function Initialize-DisplayNative {
+    if ('PCOptDisp.Trial' -as [type]) { return $true }
+    try { Add-Type -TypeDefinition $script:DisplayCode -Language CSharp -IgnoreWarnings -ErrorAction Stop; return $true }
+    catch { Write-Log ('Екран: частта на C# не се зарежда: ' + $_.Exception.Message) 'ERROR'; return $false }
+}
+
+function Get-DisplayEdid {
+    # Истинските точки и размерът в милиметри, както ги дава самият екран (само четене)
+    param([string]$Id)
+    $o = @{ W = 0; H = 0; MmW = 0; MmH = 0 }
+    $b = Get-ColorEdidBytes $Id
+    if (-not $b -or $b.Length -lt 128) { return $o }
+    if (($b[54] -bor $b[55]) -ne 0) {
+        $o.W = [int]$b[56] + (([int]$b[58] -band 0xF0) -shl 4); $o.H = [int]$b[59] + (([int]$b[61] -band 0xF0) -shl 4)
+        if ($b[71] -band 0x80) { $o.H *= 2 }
+        $o.MmW = [int]$b[66] + (([int]$b[68] -band 0xF0) -shl 4); $o.MmH = [int]$b[67] + (([int]$b[68] -band 0x0F) -shl 8)
+    }
+    if ($o.MmW -lt 100 -or $o.MmH -lt 60) { $o.MmW = 10 * [int]$b[21]; $o.MmH = 10 * [int]$b[22] }
+    # някои телевизори и проектори пишат вместо размера само пропорцията
+    if ($o.MmW -lt 100 -or $o.MmH -lt 60) { $o.MmW = 0; $o.MmH = 0 }
+    return $o
+}
+
+function Get-DisplayBest {
+    # Най-добрата от предложените: истинската; ако я няма - най-голямата със същите пропорции
+    param($Scr)
+    if ($Scr.Modes.Count -eq 0) { return $null }
+    $m = @($Scr.Modes | Where-Object { $_.W -eq $Scr.NatW -and $_.H -eq $Scr.NatH })[0]
+    if (-not $m) { $m = @($Scr.Modes | Where-Object { $_.Same -and $_.W -le $Scr.NatW } | Sort-Object -Property { $_.W * $_.H } -Descending)[0] }
+    return $m
+}
+
+function New-DisplayScreen {
+    param($Raw, [int]$Number, $Modes)
+    $e = Get-DisplayEdid $Raw.Id
+    $s = @{ Dev = $Raw.Dev; Id = $Raw.Id; Inner = $Raw.Inner; Main = $Raw.Main; Twin = $Raw.Twin; Now = $Raw; MmW = $e.MmW; MmH = $e.MmH; Name = [string]$Raw.Name; Inch = 0.0 }
+    if ($s.Inner) { $s.Name = 'Екранът на лаптопа' } elseif (-not $s.Name) { $s.Name = ('Монитор {0}' -f $Number) }
+    $w = $e.W; $h = $e.H
+    if ($Raw.PrefW * $Raw.PrefH -gt $w * $h) { $w = $Raw.PrefW; $h = $Raw.PrefH }
+    if ($Raw.Rot -band 1) { $w, $h = $h, $w; $s.MmW, $s.MmH = $s.MmH, $s.MmW }
+    $s.Known = ($w -ge 600 -and $h -ge 600)
+    if (-not $s.Known) {
+        # екранът не казва нищо: за истинска се приема най-голямата предложена
+        $top = @($Modes | Sort-Object -Property @{ E = { $_.W * $_.H }; Descending = $true })[0]
+        if ($top) { $w = $top.W; $h = $top.H } else { $w = $Raw.W; $h = $Raw.H }
+    }
+    $s.NatW = [int]$w; $s.NatH = [int]$h
+    if ($s.MmW -gt 0) { $s.Inch = [math]::Sqrt($s.MmW * $s.MmW + $s.MmH * $s.MmH) / 25.4 }
+    $s.Modes = @($Modes | Group-Object -Property { '{0}x{1}' -f $_.W, $_.H } | ForEach-Object {
+            $f = $_.Group[0]
+            @{ W = $f.W; H = $f.H; Hz = @($_.Group | ForEach-Object { $_.Hz } | Sort-Object -Unique -Descending); Same = ([math]::Abs(($s.NatW / $f.W) / ($s.NatH / $f.H) - 1) -le 0.015) }
+        } | Sort-Object -Property { $_.W * $_.H } -Descending)
+    $s.Best = Get-DisplayBest $s
+    return $s
+}
+
+function Get-DisplaySizeScale {
+    # Какъв мащаб дава четлив текст според истинския размер: лаптопът се гледа отблизо, мониторът - от по-далече
+    param($Scr)
+    if ($Scr.Inch -lt 7 -or $Scr.Inch -gt 36 -or $Scr.Now.DpiMax -le 0) { return 0 }
+    $ppi = [math]::Sqrt($Scr.NatW * $Scr.NatW + $Scr.NatH * $Scr.NatH) / $Scr.Inch
+    $want = 100 * $ppi / $(if ($Scr.Inner) { 113 } else { 105 })
+    $best = 100
+    foreach ($p in [PCOptDisp.Io]::Steps) { if ($p -le $Scr.Now.DpiMax -and [math]::Abs($p - $want) -lt [math]::Abs($best - $want)) { $best = $p } }
+    return $best
+}
+
+function Get-DisplayStep {
+    # Съседният мащаб: -1 по-дребно, 1 по-едро; 0, ако няма
+    param([int]$From, [int]$Move, [int]$Max)
+    $i = [array]::IndexOf([PCOptDisp.Io]::Steps, $From) + $Move
+    if ($From -le 0 -or $i -lt 0 -or $i -ge [PCOptDisp.Io]::Steps.Length -or [PCOptDisp.Io]::Steps[$i] -gt $Max) { return 0 }
+    return [PCOptDisp.Io]::Steps[$i]
+}
+
+function Get-DisplayVerdict {
+    # Какво не е наред с образа - с думи
+    param($Scr, [string]$Card = '')
+    $n = $Scr.Now
+    $r = @{ Kind = 'ok'; Title = 'Образът е точен'; Text = ('Показва се истинската резолюция на екрана: {0} × {1}. Нищо не е разтегнато.' -f $n.W, $n.H) }
+    $k = ($Scr.NatW / $n.W) / ($Scr.NatH / $n.H)
+    if ([math]::Abs($k - 1) -gt 0.015) {
+        if ($n.Scaling -eq 4 -or $n.Scaling -eq 2) {
+            $r = @{ Kind = 'bars'; Title = 'Образът не заема целия екран'; Text = ('Сега е {0} × {1}, а екранът е {2} × {3} - има друга форма, затова отстрани или горе и долу остават черни ивици.' -f $n.W, $n.H, $Scr.NatW, $Scr.NatH) }
+        } else {
+            $dir = 'на ширина'; $p = $k - 1; if ($k -lt 1) { $dir = 'на височина'; $p = 1 / $k - 1 }
+            $r = @{ Kind = 'stretch'; Title = ('Образът е разтегнат {0} с около {1:N0} %' -f $dir, (100 * $p)); Text = ('Сега е {0} × {1}, а екранът е {2} × {3} - има друга форма. Затова иконите, буквите и лицата изглеждат продълговати.' -f $n.W, $n.H, $Scr.NatW, $Scr.NatH) }
+        }
+    } elseif ($n.W -lt $Scr.NatW) {
+        $r = @{ Kind = 'blur'; Title = 'Образът е размазан'; Text = ('Пропорциите са верни, но се показват {0} × {1} точки върху екран с {2} × {3}. Буквите са неясни и всичко е по-голямо от нужното.' -f $n.W, $n.H, $Scr.NatW, $Scr.NatH) }
+    } elseif ($n.W -gt $Scr.NatW) {
+        $r = @{ Kind = 'blur'; Title = 'Резолюцията е над истинската'; Text = ('Зададени са {0} × {1}, а екранът има само {2} × {3} точки. Видеокартата ги свива и дребният текст губи яснота.' -f $n.W, $n.H, $Scr.NatW, $Scr.NatH) }
+    }
+    $r.Driver = ''
+    if ($r.Kind -ne 'ok' -and $Scr.Known -and (-not $Scr.Best -or $Scr.Best.W -ne $Scr.NatW -or $Scr.Best.H -ne $Scr.NatH)) {
+        $r.Driver = 'Истинската резолюция я няма сред тези, които видеокартата предлага. Обикновено значи, че липсва истинският ѝ драйвер'
+        if ($Card) { $r.Driver += (' (сега работи „{0}“)' -f $Card) }
+        $r.Driver += '. Сложи го, рестартирай и отвори пак това меню. При външен монитор помага и друг кабел.'
+    }
+    return $r
+}
+
+function Get-DisplaySpacing {
+    # Разстоянието между иконите: 100 = стандартното
+    $o = @{ X = 100; Y = 100 }
+    try {
+        $r = Get-ItemProperty -LiteralPath 'HKCU:\Control Panel\Desktop\WindowMetrics' -ErrorAction Stop
+        foreach ($k in @(@('X', 'IconSpacing'), @('Y', 'IconVerticalSpacing'))) { $v = 0; if ([int]::TryParse([string]$r.($k[1]), [ref]$v) -and $v -lt 0) { $o[$k[0]] = [int][math]::Round($v / -11.25) } }
+    } catch { }
+    return $o
+}
+
+function Set-DisplaySpacing {
+    param([int]$X, [int]$Y)
+    $k = 'HKCU:\Control Panel\Desktop\WindowMetrics'
+    Set-ItemProperty -LiteralPath $k -Name 'IconSpacing' -Value ([string][int](-11.25 * $X)) -Type String -ErrorAction Stop
+    Set-ItemProperty -LiteralPath $k -Name 'IconVerticalSpacing' -Value ([string][int](-11.25 * $Y)) -Type String -ErrorAction Stop
+}
+
+function Get-DisplayBackup {
+    $o = @{ Screens = @{}; Icons = 0; X = 0; Y = 0 }
+    $j = Read-GameJson $script:DisplayFile
+    if (-not $j) { return $o }
+    foreach ($s in @($j.Screens | Where-Object { $_ -and $_.Id })) { $o.Screens[[string]$s.Id] = @{ W = [int]$s.W; H = [int]$s.H; Hz = [int]$s.Hz; Scaling = [int]$s.Scaling; Dpi = [int]$s.Dpi } }
+    $o.Icons = [int]$j.Icons; $o.X = [int]$j.X; $o.Y = [int]$j.Y
+    return $o
+}
+
+function Save-DisplayBackup {
+    param($Old)
+    if ($Old.Screens.Count -eq 0 -and $Old.Icons -le 0 -and $Old.X -le 0) { Remove-Item -LiteralPath $script:DisplayFile -Force -ErrorAction SilentlyContinue; return }
+    if (-not (Test-Path -LiteralPath $script:AppDir)) { New-Item -ItemType Directory -Path $script:AppDir -Force | Out-Null }
+    $o = [ordered]@{ Screens = @(); Icons = [int]$Old.Icons; X = [int]$Old.X; Y = [int]$Old.Y }
+    foreach ($id in @($Old.Screens.Keys)) { $s = $Old.Screens[$id]; $o.Screens += [pscustomobject]@{ Id = $id; W = $s.W; H = $s.H; Hz = $s.Hz; Scaling = $s.Scaling; Dpi = $s.Dpi } }
+    Write-TextFileAtomic -Path $script:DisplayFile -Text (ConvertTo-Json -InputObject ([pscustomobject]$o) -Depth 4)
+}
+
+function Get-DisplayNotes {
+    param($Screens)
+    $n = @()
+    if ([string]$env:SESSIONNAME -like 'RDP-*') { $n += 'Гледаш компютъра през отдалечена връзка - резолюцията я определя тя, а не истинският екран.' }
+    if (@($Screens | Where-Object { $_.Twin }).Count -gt 0) { $n += 'Екраните са дублирани (показват едно и също), затова резолюцията им е обща и на единия може да е разтегната. С Win+P избери „Разширяване“, за да има всеки своята.' }
+    if (Get-ConsoleUserIfDifferent) { $n += 'Програмата работи с друг администраторски акаунт. Резолюцията се запазва, но мащабът и разстоянието между иконите може да не важат за твоя - смени ги от „Екран“ в Настройки.' }
+    try {
+        $r = Get-ItemProperty -LiteralPath 'HKCU:\Control Panel\Desktop' -ErrorAction Stop
+        if ([int]$r.Win8DpiScaling -eq 1 -and [int]$r.LogPixels -gt 0) { $n += ('Зададен е собствен мащаб {0:N0} % за всичко. Докато го има, избраният тук мащаб не важи - махни го от „Настройки → Система → Екран → Мащабиране по избор“.' -f ([int]$r.LogPixels / 0.96)) }
+    } catch { }
+    return $n
+}
+
+function Get-DisplayText {
+    # Един ред за екрана: за хода, лога и файла за помощ
+    param($Scr, [string]$Card = '')
+    $n = $Scr.Now; $v = Get-DisplayVerdict $Scr $Card
+    return ('{0}: {1} × {2}, {3} Hz, мащаб {4}, истинската е {5} × {6}{7} - {8}' -f $Scr.Name, $n.W, $n.H, $n.Hz, $(if ($n.Dpi) { '{0} % (препоръчан {1} %)' -f $n.Dpi, $n.DpiRec } else { 'неизвестен' }), $Scr.NatW, $Scr.NatH, $(if ($Scr.Inch -gt 0) { ', {0:N1} инча' -f $Scr.Inch } else { '' }), $v.Title)
+}
+
+function Get-DisplayScreens {
+    $hw = [PCOptDisp.Trial]::Hw; $out = @(); $i = 0
+    foreach ($r in $hw.Read()) { $i++; $out += (New-DisplayScreen $r $i @($hw.Modes($r.Dev))) }
+    return $out
+}
+
+function Start-DisplayFlow {
+    Say ' ═══════════════ ЕКРАН: РЕЗОЛЮЦИЯ, МАЩАБ И ИКОНИ ═══════════════' White
+    if (-not (Initialize-DisplayNative)) { Say ' Тази функция не можа да се зареди на този компютър. Подробности има в дневника.' Red; return }
+    Say ' Чета данните на екраните (само чета)' Cyan
+    $scr = @(Get-DisplayScreens)
+    if ($scr.Count -eq 0) { Say ' Не намерих включен екран.' Yellow; return }
+    $card = ''
+    try { $card = (@(Get-CimInstance -ClassName Win32_VideoController -OperationTimeoutSec 10 -ErrorAction Stop | Where-Object { [int]$_.CurrentHorizontalResolution -gt 0 } | ForEach-Object { [string]$_.Name } | Select-Object -Unique) -join ', ') } catch { }
+    foreach ($s in $scr) {
+        $t = Get-DisplayText $s $card
+        Say ('  ' + $t) $(if ((Get-DisplayVerdict $s $card).Kind -eq 'ok') { 'Green' } else { 'Yellow' })
+        Write-Log ('Екран: {0} | {1} | {2} | показване {3} | {4} | резолюции: {5}' -f $s.Dev, $s.Id, $t, $s.Now.Scaling, $card, ((@($s.Modes | ForEach-Object { '{0}x{1}@{2}' -f $_.W, $_.H, ($_.Hz -join '/') })) -join ' '))
+    }
+    $d = @{ Title = 'Екран: резолюция, мащаб и икони'; Screens = $scr; Cur = 0; Placed = $false; Tab = 'auto'; Card = $card; Notes = @(Get-DisplayNotes $scr); Old = (Get-DisplayBackup); Space = (Get-DisplaySpacing); SpaceNew = $false; More = $false; Msg = ''; Warn = ''; Back = $false; Log = (New-Object 'System.Collections.Generic.List[string]')
+        Intro = ''; Metrics = $null; Cats = @(); Items = @() }
+    [PCOptDisp.Trial]::Start()
+    try { [void](Request-GuiCards -Mode 'display' -Data $d) } finally { [PCOptDisp.Trial]::Stop() }
+    if ($d.Log.Count -eq 0) { Say ' Нищо не е сменено.' DarkGray }
+    foreach ($x in $d.Log) { Say (' ' + $x) Green }
+    Say ' Готово.' Green
+}
+
+# ============================================================================
 #  КОЙ МЕ ГЛЕДА И СЛУША: кои програми са ползвали камерата, микрофона и местоположението
 #  Windows сам записва това - тук само се чете и се сменя същото, което се сменя в „Поверителност“.
 # ============================================================================
@@ -19073,6 +20324,114 @@ function Set-GuiThemeChoice {
     Restart-GuiWindow
 }
 
+# ---------------------------------------------------------------- новини за самата програма: нова версия, инсталиране
+function New-GuiWindowFromXaml {
+    param($Palette)
+    $xaml = $script:GuiXaml
+    $Palette['ACCENT0'] = '#00' + ([string]$Palette.ACCENT).TrimStart('#')
+    foreach ($k in @($Palette.Keys)) { if ($Palette[$k] -is [string]) { $xaml = $xaml.Replace('{' + $k + '}', $Palette[$k]) } }
+    return [Windows.Markup.XamlReader]::Parse($xaml)
+}
+
+function Start-GuiVersionCheck {
+    # Веднъж при пускане, в отделна нишка с нисък приоритет - прозорецът не я чака. Без интернет просто няма новина.
+    if ($script:VersionCheck -or -not (Test-AppCanUpdate)) { return }
+    $script:VersionCheck = @{ Done = $true }
+    $done = Confirm-AppStarted
+    Sync-AppCopies
+    if ($done) {
+        $n = @($done.Notes | ForEach-Object { [string]$_ })
+        $script:AppNews = @{ Kind = 'done'; Title = ('PC Optimizer е обновен до версия {0}' -f $script:AppVersion); Notes = $n; Text = ''; Main = @('version', 'Инсталиране и обновяване'); Alt = 'Добре' }
+        Show-GuiNews
+        return
+    }
+    $c = Get-UpdateConfig
+    if ([string]$c.Mode -ne 'off') {
+        $code = '$ErrorActionPreference = ''Stop''' + "`n"
+        foreach ($f in @('Get-WebBytes', 'Read-AppManifest', 'Test-NewerVersion', 'Get-ScriptVersion', 'Save-AppUpdate', 'Test-AppScript', 'Find-AppUpdate')) { $code += ('function {0} {{{1}}}' -f $f, (Get-Item -LiteralPath ('function:' + $f)).Definition) + "`n" }
+        $code += 'Find-AppUpdate @Ask'
+        $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+        $rs.SessionStateProxy.SetVariable('Ask', @{ Url = $script:UpdateUrl; Current = $script:AppVersion; Bad = @($c.Bad); Root = $script:UpdateDir; Exe = (Get-PowerShellExe); Stage = ([string]$c.Mode -eq 'auto') })
+        $ps = [powershell]::Create(); $ps.Runspace = $rs
+        [void]$ps.AddScript('[System.Threading.Thread]::CurrentThread.Priority = ''BelowNormal''').AddStatement().AddScript($code)
+        $script:VersionCheck = @{ PS = $ps; RS = $rs; Handle = $ps.BeginInvoke(); Start = (Get-Date) }
+    }
+    Show-GuiInvite $c
+}
+
+function Show-GuiInvite {
+    # Предлага инсталиране, когато работи от папка на твърдия диск. „Не сега“ се помни. От флашка не пита.
+    param($Config)
+    if ($Config.NoInvite -or (Test-AppInstalled)) { return }
+    try { if ((New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot((Get-SelfDir)))).DriveType -ne 'Fixed') { return } } catch { return }
+    $main = Join-Path $script:InstallDir 'PCOptimizer.ps1'
+    if ((Test-Path -LiteralPath $main) -and -not (Test-NewerVersion $script:AppVersion (Get-ScriptVersion $main))) { return }
+    $script:AppNews = @{ Kind = 'invite'; Title = 'Инсталирай PC Optimizer на този компютър'; Notes = @(); Main = @('appinstall', 'Инсталирай'); Alt = 'Не сега'
+        Text = 'Получаваш икона на работния плот и в менюто „Старт“, а новите версии идват сами - без да теглиш и разархивираш.' }
+    Show-GuiNews
+}
+
+function Update-GuiVersionCheck {
+    $k = $script:VersionCheck
+    if (-not $k -or -not $k.PS) { return }
+    $late = (((Get-Date) - $k.Start).TotalSeconds -gt 400)
+    if (-not $k.Handle.IsCompleted -and -not $late) { return }
+    $script:VersionCheck = @{ Done = $true }
+    $r = $null
+    if ($late) { try { [void]$k.PS.BeginStop($null, $null) } catch { }; Write-Diag 'ОБНОВЯВАНЕ' 'Проверката за нова версия не завърши навреме.'; return }
+    try { $r = @($k.PS.EndInvoke($k.Handle) | Where-Object { $_ -and $_.PSObject.Properties['Newer'] })[-1] } catch { Write-Diag 'ОБНОВЯВАНЕ' ('Проверката спря: {0}' -f $_.Exception.Message) }
+    try { $k.PS.Dispose(); $k.RS.Close() } catch { }
+    if (-not $r) { return }
+    if (-not $r.Ok) { Write-Diag 'ОБНОВЯВАНЕ' ('Няма отговор за нова версия: {0}' -f $r.Message); return }
+    Write-Diag 'ОБНОВЯВАНЕ' ('Последна версия {0}, твоята е {1}{2}{3}' -f $r.Version, $script:AppVersion, $(if ($r.Staged) { ', изтеглена и пробвана' } else { '' }), $(if ($r.Message) { '. ' + $r.Message } else { '' }))
+    try { Set-UpdateConfig @{ Checked = (Get-Date).ToString('dd.MM.yyyy HH:mm'); Latest = $r.Version } } catch { }
+    if (-not $r.Newer) { return }
+    $script:AppNews = @{ Kind = 'update'; Version = $r.Version; Title = ('Има нова версия на PC Optimizer - {0}' -f $r.Version); Notes = @($r.Notes); Text = 'Отнема около минута и програмата се отваря наново.'
+        Main = @('appupdate', 'Обнови'); Alt = 'По-късно' }
+    if ($r.Staged) {
+        $script:StagedVersion = $r.Version; $script:StagedNotes = @($r.Notes)
+        $script:AppNews.Title = ('Версия {0} е изтеглена' -f $r.Version); $script:AppNews.Text = 'Ще се сложи сама, щом затвориш програмата.'; $script:AppNews.Main = @('appupdate', 'Обнови сега')
+    }
+    Show-GuiNews
+}
+
+function Show-GuiNews {
+    # Лентата най-горе на началния екран; за нова версия - и в менюто, за да се вижда отвсякъде
+    $g = $script:Gui
+    $n = $script:AppNews
+    $g.VersionText.Text = 'версия ' + $script:AppVersion
+    $g.VersionText.Foreground = New-GuiBrush $g.Palette.ONMUTED
+    $g.VersionText.Cursor = $null; $g.VersionText.ToolTip = $null
+    if (-not $n) { $g.NewsBar.Visibility = 'Collapsed'; return }
+    $g.NewsTitle.Text = [string]$n.Title
+    $g.NewsText.Text = [string]$n.Text
+    $g.NewsText.Visibility = $(if ($n.Text) { 'Visible' } else { 'Collapsed' })
+    $g.NewsList.Children.Clear()
+    $show = @($n.Notes | Select-Object -First 5)
+    foreach ($x in $show) { [void]$g.NewsList.Children.Add((New-GuiText ('•  ' + $x) 13.5 '' 'Normal' 4)) }
+    if (@($n.Notes).Count -gt $show.Count) { [void]$g.NewsList.Children.Add((New-GuiText ('и още {0} - виж „Какво е новото“' -f (@($n.Notes).Count - $show.Count)) 13 $g.Palette.MUTED 'Normal' 4)) }
+    $g.NewsMain.Tag = [string]$n.Main[0]; $g.NewsMain.Content = New-GuiIconLabel ([string]$n.Main[1]) $(if ($n.Kind -eq 'done') { 0xE713 } else { 0xE896 })
+    $g.NewsMain.Visibility = $(if ($n.Kind -eq 'done') { 'Collapsed' } else { 'Visible' })
+    $g.NewsAlt.Content = [string]$n.Alt
+    $g.NewsIcon.Child = New-GuiIconText -Code $(if ($n.Kind -eq 'done') { 0xE73E } else { 0xE896 }) -Size 18 -Color $g.Palette.ONLIME
+    $g.NewsIcon.Child.HorizontalAlignment = 'Center'; $g.NewsIcon.Child.VerticalAlignment = 'Center'
+    $g.NewsBar.Visibility = 'Visible'
+    if ($n.Kind -eq 'update') {
+        $g.VersionText.Text = ('има нова версия {0}' -f $n.Version)
+        $g.VersionText.Foreground = New-GuiBrush $g.Palette.LIME
+        $g.VersionText.Cursor = 'Hand'
+        $g.VersionText.ToolTip = 'Покажи какво е новото'
+    }
+}
+
+function Hide-GuiNews {
+    $n = $script:AppNews
+    if ($n -and $n.Kind -eq 'invite') { try { Set-UpdateConfig @{ NoInvite = $true } } catch { } }
+    $keep = ($n -and $n.Kind -eq 'update')
+    $script:Gui.NewsBar.Visibility = 'Collapsed'
+    if (-not $keep) { $script:AppNews = $null; Show-GuiNews }   # новата версия остава да се вижда в менюто
+}
+
 function Restart-GuiWindow {
     # Прозорецът се отваря наново със същото място, размер и раздел; работата отзад не се прекъсва
     $g = $script:Gui
@@ -19141,6 +20500,7 @@ function Set-OptTarget {
     switch ([string]$It.Mod) {
         'privacy' { Set-PrivacyTarget $It $Value }
         'game' { Set-GameTarget $It $Value }
+        'app' { Set-AppTarget $It $Value }
         default { Set-OverlayTarget $It $Value }
     }
 }
@@ -19150,6 +20510,7 @@ function Update-OptState {
     switch ([string]$It.Mod) {
         'privacy' { Update-PrivacyState $It }
         'game' { Update-GameState $It }
+        'app' { Update-AppItem $It }
         '' { Update-OverlayState $It }
     }
 }
@@ -19319,7 +20680,7 @@ $script:GuiSections = @(
     @{ Key = 'net'; Title = 'Интернет и защита'; Sub = 'Връзка, камера, браузъри'; Icon = 0xE774; Lead = 'Къде е проблемът с интернета и кои програми ползват камерата, микрофона и местоположението.' }
     @{ Key = 'care'; Title = 'Поддръжка'; Sub = 'Здраве и почистване'; Icon = 0xE95E; Lead = 'Провери, почисти и поправи - когато нещо е бавно, пълно или счупено.' }
     @{ Key = 'win11'; Title = 'Windows 11'; Sub = 'Надстройване без загуба'; Icon = 0xE770; Lead = 'Премини към Windows 11, без да губиш файлове и програми.' }
-    @{ Key = 'help'; Title = 'Помощ'; Sub = 'Самопроверка и отчети'; Icon = 0xE897; Lead = 'Отчети, дневник и проверка дали самата програма работи както трябва.' }
+    @{ Key = 'help'; Title = 'Помощ'; Sub = 'Обновяване и отчети'; Icon = 0xE897; Lead = 'Нови версии, отчети и проверка дали самата програма работи както трябва.' }
 )
 
 $script:GuiActions = @(
@@ -19343,7 +20704,8 @@ $script:GuiActions = @(
     @{ Section = 'speed'; Name = 'onedriveedge'; Icon = 0xE753; Title = 'OneDrive и Edge'; Note = 'pick'; Keys = 'edge onedrive облак реклами браузър microsoft премахни copilot'; Desc = 'Пълно премахване на OneDrive и Edge без реклами, пазаруване и Copilot.' }
     @{ Section = 'speed'; Name = 'undo'; Icon = 0xE7A7; Title = 'История и връщане'; Note = 'pick'; Keys = 'върни отмени откажи назад undo възстанови промени'; Desc = 'Върни поотделно каквото си променил с „Махни излишното“ и „Настройки за бързина“.' }
     @{ Section = 'look'; Name = 'customize'; Icon = 0xE771; Title = 'Персонализиране'; Note = 'live'; Keys = 'лента задачи explorer изглед икони десен бутон разширения игри game mode менюто старт start'; Desc = 'Лента на задачите, Explorer, работен плот, тъмен режим и игри - с превключватели.' }
-    @{ Section = 'look'; Name = 'colors'; Icon = 0xE790; Title = 'Цветове на монитора'; Pill = 'ново'; Note = 'live'; Keys = 'цвят цветове монитор екран дисплей калибриране калибрация калибрирай яркост контраст гама наситеност топлота бледо избеляло синьо жълто розово лаптоп настройка color calibration gamma icc vibrance saturation'; Desc = 'Поправя лошите цветове: автоматично, с готови варианти или ръчно, докато гледаш.' }
+    @{ Section = 'look'; Name = 'display'; Icon = 0xE7F4; Title = 'Екран: резолюция, мащаб и икони'; Note = 'live'; Keys = 'резолюция резулюция екран дисплей монитор разтегнат разтеглен продълговат сплескан мащаб скала икони едри дребни малки размазан мътен hz херца честота resolution scale dpi stretch icons лаптоп телевизор'; Desc = 'Оправя разтеглен или размазан образ и размера на всичко: автоматично или ръчно, с връщане.' }
+    @{ Section = 'look'; Name = 'colors'; Icon = 0xE790; Title = 'Цветове на монитора'; Note = 'live'; Keys = 'цвят цветове монитор екран дисплей калибриране калибрация калибрирай яркост контраст гама наситеност топлота бледо избеляло синьо жълто розово лаптоп настройка color calibration gamma icc vibrance saturation'; Desc = 'Поправя лошите цветове: автоматично, с готови варианти или ръчно, докато гледаш.' }
     @{ Section = 'look'; Name = 'darkmode'; Icon = 0xE708; Title = 'Тъмен и светъл режим'; Note = 'live'; Keys = 'тъмно светло черно бяло тема dark light вечер нощ цвят chrome'; Desc = 'Поотделно за папките, лентата, всеки браузър и програмите - тъмно, светло или както Windows. Може и автоматично вечер.' }
     @{ Section = 'look'; Name = 'overlays'; Icon = 0xE9D9; Title = 'Броячи на екрана (FPS, CPU, GPU)'; Note = 'live'; Keys = 'fps фпс брояч цифри екран nvidia нвидиа amd msi afterburner rivatuner rtss game bar overlay кадри температура горе вдясно'; Desc = 'Махни или върни броячите на NVIDIA, AMD, RivaTuner и Game Bar - или сложи брояч, който се вижда само на работния плот.' }
     @{ Section = 'look'; Name = 'shortcuts'; Icon = 0xE71B; Title = 'Преки пътища на работния плот'; Note = 'pick'; Keys = 'икона икони десктоп desktop shortcut пряк път'; Desc = 'Всички инсталирани програми на едно място - избери кои да имат икона на работния плот.' }
@@ -19359,8 +20721,9 @@ $script:GuiActions = @(
     @{ Section = 'care'; Name = 'repair'; Icon = 0xE90F; Title = 'Поправи Windows'; Note = 'pick'; Keys = 'счупено грешка забива син екран не работи dism sfc chkdsk windows update мрежа интернет бъг бавен'; Desc = 'Системни файлове (DISM, SFC), диск, Windows Update и мрежа.' }
     @{ Section = 'care'; Name = 'tasks'; Icon = 0xE787; Title = 'Планирани задачи'; Note = 'pick'; Keys = 'график задача scheduler автоматично scheduled'; Desc = 'Какво пуска Windows по график - пусни, спри, изключи.' }
     @{ Section = 'win11'; Name = 'win11'; Icon = 0xE770; Title = 'Надстройване до Windows 11'; Note = 'ask'; Keys = 'надстройка ъпгрейд upgrade eleven tpm нова windows'; Desc = 'Без загуба на файлове и програми - и на неподдържан хардуер.' }
+    @{ Section = 'help'; Name = 'version'; Icon = 0xE896; Title = 'Инсталиране и обновяване'; Pill = 'ново'; Note = 'ask'; Keys = 'инсталирай инсталиране обнови обновяване ъпдейт update install github нова версия премахни деинсталирай програмата автоматично икона'; Desc = 'Сложи PC Optimizer на компютъра и новите версии ще идват сами.' }
     @{ Section = 'help'; Name = 'selftest'; Icon = 0xE9D9; Title = 'Самопроверка'; Note = 'safe'; Keys = 'тест грешка бъг проблем проверка'; Desc = 'Проверява дали програмата работи правилно, без да променя нищо.' }
-    @{ Section = 'help'; Name = 'savelog'; Icon = 0xE74E; Title = 'Файл за помощ'; Note = 'copy'; Keys = 'лог log забива блокира замръзва грешка бъг изпрати помощ диагностика zip проблем'; Desc = 'Събира логовете в един файл на работния плот, за да се види какво се е объркало.' }
+    @{ Section = 'help'; Name = 'savelog'; Icon = 0xE74E; Title = 'Файл за помощ'; Note = 'copy'; Keys = 'лог log забива блокира замръзва грешка бъг изпрати помощ диагностика zip проблем'; Desc = 'Целият ти престой в един файл на работния плот. Същото прави бутонът „Лог“ горе (Ctrl+L).' }
     @{ Section = 'help'; Name = 'report'; Icon = 0xE8A5; Title = 'Последният отчет'; Note = 'open'; Keys = 'отчет резултат html'; Desc = 'Отваря последния отчет от проверката на драйверите.' }
     @{ Section = 'help'; Name = 'files'; Icon = 0xE838; Title = 'Отчети и логове'; Note = 'open'; Keys = 'лог log дневник папка отчет'; Desc = 'Папката с всички отчети и дневника на програмата.' }
 )
@@ -19388,6 +20751,7 @@ $script:GuiGoals = @(
     @{ Title = 'Искам да махна програма'; Icon = 0xE738; Go = 'uninstall'; Desc = 'Всички програми с размер и кога си ги ползвал.' }
     @{ Title = 'Кой ме гледа и слуша?'; Icon = 0xE890; Go = 'privacy'; Desc = 'Кой е ползвал камерата, микрофона и местоположението.' }
     @{ Title = 'Програмите ми са стари'; Icon = 0xE777; Go = 'updates'; Desc = 'Новите версии на едно място - избираш кои.' }
+    @{ Title = 'Образът е разтегнат или размазан'; Icon = 0xE7F4; Go = 'display'; Desc = 'Продълговати икони, неясни букви, всичко е твърде едро или дребно.' }
     @{ Title = 'Цветовете на екрана са лоши'; Icon = 0xE790; Go = 'colors'; Desc = 'Избелели, синкави или тъмни - поправи ги, докато гледаш.' }
     @{ Title = 'Пречат ми цифри на екрана'; Icon = 0xE9D9; Go = 'overlays'; Desc = 'Махни броячите за FPS, GPU и CPU или ги върни.' }
     @{ Title = 'Искам тъмен режим'; Icon = 0xE708; Go = 'darkmode'; Desc = 'За Windows, браузърите и програмите поотделно.' }
@@ -19975,6 +21339,7 @@ $script:GuiXaml = @'
               <TextBlock x:Name="CloseTaskText" Text="Затвори задачата" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
+          <Button x:Name="LogButton" Style="{StaticResource Secondary}" Margin="0,0,8,0" Padding="13,8" ToolTip="Записва на работния плот всичко от този престой в един файл - работи по всяко време, и докато върви задача (Ctrl+L)"/>
           <Button x:Name="ThemeButton" Style="{StaticResource Secondary}" Margin="0,0,8,0" Padding="12,8"/>
           <Button x:Name="ShotButton" Style="{StaticResource Secondary}" Margin="0" Padding="12,8" ToolTip="Снимка на прозореца на програмата - записва се на работния плот (или натисни F12)"/>
         </StackPanel>
@@ -20009,6 +21374,20 @@ $script:GuiXaml = @'
       </DockPanel>
       <ScrollViewer x:Name="HomeView" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="16,0,0,0" Margin="0,0,4,8">
         <StackPanel Margin="14,8,22,16">
+          <Border x:Name="NewsBar" Visibility="Collapsed" Background="{CARD}" CornerRadius="16" BorderBrush="{ACCENT}" BorderThickness="1.5" Padding="20,16,18,17" Margin="0,0,0,18">
+            <DockPanel>
+              <Border x:Name="NewsIcon" DockPanel.Dock="Left" Width="40" Height="40" CornerRadius="12" Background="{LIME}" VerticalAlignment="Top" Margin="0,1,16,0"/>
+              <StackPanel>
+                <TextBlock x:Name="NewsTitle" FontSize="17" FontWeight="SemiBold" FontFamily="{StaticResource Head}" TextWrapping="Wrap"/>
+                <StackPanel x:Name="NewsList" Margin="0,2,0,0"/>
+                <TextBlock x:Name="NewsText" FontSize="13.5" Foreground="{MUTED}" TextWrapping="Wrap" Margin="0,5,0,0"/>
+                <WrapPanel Margin="0,13,0,-8">
+                  <Button x:Name="NewsMain" Style="{StaticResource Primary}" Margin="0,0,10,8"/>
+                  <Button x:Name="NewsAlt" Style="{StaticResource Secondary}" Margin="0,0,10,8"/>
+                </WrapPanel>
+              </StackPanel>
+            </DockPanel>
+          </Border>
           <Border x:Name="HeroCard" CornerRadius="20" Padding="30,24,26,24" Margin="0,0,0,26">
             <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="{HERO1}" Offset="0"/><GradientStop Color="{HERO2}" Offset="1"/></LinearGradientBrush></Border.Background>
             <Grid>
@@ -20329,15 +21708,16 @@ $script:GuiXaml = @'
         </Border>
         <Border Background="{CARD}" CornerRadius="22" BorderBrush="{LINE}" BorderThickness="1" Padding="32,28,32,28">
           <StackPanel>
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,18">
-              <Border Width="44" Height="44" CornerRadius="13" Background="{LIME}">
+            <DockPanel Margin="0,0,0,18">
+              <Button x:Name="AskLog" DockPanel.Dock="Right" Style="{StaticResource Mini}" Content="Запази лог" VerticalAlignment="Top" Margin="14,0,0,0" ToolTip="Записва всичко от този престой в един файл на работния плот (Ctrl+L)"/>
+              <Border Width="44" Height="44" CornerRadius="13" Background="{LIME}" DockPanel.Dock="Left">
                 <TextBlock FontFamily="{StaticResource Ico}" Text="&#xE897;" FontSize="21" Foreground="{ONLIME}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
               </Border>
               <StackPanel Margin="14,0,0,0" VerticalAlignment="Center">
                 <TextBlock x:Name="AskTask" FontSize="14.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                 <TextBlock Text="чака твоя отговор, за да продължи" FontSize="13" Foreground="{MUTED}"/>
               </StackPanel>
-            </StackPanel>
+            </DockPanel>
             <TextBlock x:Name="AskText" FontSize="21" FontWeight="SemiBold" FontFamily="{StaticResource Head}" TextWrapping="Wrap" Margin="0,0,0,16"/>
             <Border x:Name="AskContextBox" Background="{BG}" CornerRadius="12" Padding="16,12" Margin="0,0,0,20" Visibility="Collapsed">
               <StackPanel>
@@ -20372,7 +21752,7 @@ Initialize-AppDir
 function Write-Host {
     param([Parameter(Position = 0, ValueFromRemainingArguments = $true)] $Object, $ForegroundColor, $BackgroundColor, [switch]$NoNewline, $Separator)
     $text = (@($Object) | ForEach-Object { [string]$_ }) -join ' '
-    if ($text.Trim() -and $text[0] -ne "`r") { Write-Diag 'ХОД' $text }
+    if ($text.Trim() -and $text[0] -ne "`r" -and $text -notmatch '^[\s.·]+$') { Write-Diag 'ХОД' $text }
     $sync.Lines.Enqueue([pscustomobject]@{ T = $text; C = [string]$ForegroundColor; N = [bool]$NoNewline })
 }
 function Clear-Host { $sync.Lines.Enqueue([pscustomobject]@{ T = '__clear__'; C = ''; N = $false }) }
@@ -20384,7 +21764,7 @@ function Request-UiInput {
     Write-Diag 'ВЪПРОС' $Text
     while (-not $sync.AnswerReady.Wait(200)) { if ($sync.Closing) { throw 'Прозорецът беше затворен.' } }
     $sync.Prompt = $null
-    if ($Kind -ne 'text') { Write-Diag 'ОТГОВОР' ([string]$sync.Answer) }
+    if ($Kind -ne 'text') { Write-Diag 'ОТГОВОР' ([string]$sync.Answer) } else { Write-Diag 'ОТГОВОР' ('(написан текст, {0} знака)' -f ([string]$sync.Answer).Length) }
     return [string]$sync.Answer
 }
 function Read-Host {
@@ -20413,10 +21793,10 @@ function Set-WatchLog {
     [PCOptimizerNative.LiveMon]::Watch($Path)
 }
 function Set-StepInfo {
-    param([string]$Name, [string]$Note = '', [bool]$Alert = $false)
+    param([string]$Name, [string]$Note = '', [bool]$Alert = $false, [string]$Work = '')
     if ($sync.Closing) { return }   # изоставена задача - прозорецът вече следи друга
     [PCOptimizerNative.Guard]::Install = $true
-    $sync.Step = [pscustomobject]@{ Name = $Name; Note = $Note; Alert = $Alert }
+    $sync.Step = [pscustomobject]@{ Name = $Name; Note = $Note; Alert = $Alert; Work = $Work }
 }
 function Clear-StepInfo { $sync.Step = $null; $sync.SkipStep = $false; if (-not $sync.Closing) { [PCOptimizerNative.Guard]::Install = $false } }
 function Test-StepSkip { if ($sync.SkipStep) { $sync.SkipStep = $false; return $true }; return $false }
@@ -20425,8 +21805,10 @@ function Request-GuiCards {
     $sync.AnswerReady.Reset()
     $sync.Answer = $null
     $sync.Select = [pscustomobject]@{ Id = [guid]::NewGuid().ToString(); Mode = $Mode; Data = $Data }
+    if ($Mode -ne 'select') { Write-Diag 'СПИСЪК' ('екран „{0}“' -f $Mode) }
     while (-not $sync.AnswerReady.Wait(200)) { if ($sync.Closing) { throw 'Прозорецът беше затворен.' } }
     $sync.Select = $null
+    if ($Mode -ne 'select') { $x = [string]$sync.Answer; if ($x.Length -gt 800) { $x = $x.Substring(0, 800) + '...' }; Write-Diag 'ИЗБОР' ('екран „{0}“: {1}' -f $Mode, $x) }
     return [string]$sync.Answer
 }
 function Wait-OptimizerSelection {
@@ -20434,10 +21816,12 @@ function Wait-OptimizerSelection {
     param($Items, $Snapshot, [hashtable]$PageOptions = @{}, [string]$FilePrefix = 'Optimizer')
     $data = New-GuiCardData -Items $Items -Snapshot $Snapshot -PageOptions $PageOptions
     Write-Host ' Избери в прозореца какво да се направи и натисни „Приложи избраното“.' -ForegroundColor White
+    Write-DiagList -Items $Items -Title $(if ($PageOptions.PageTitle) { [string]$PageOptions.PageTitle } else { $FilePrefix })
     $ans = Request-GuiCards -Mode 'select' -Data $data
-    if (-not $ans) { return $null }
+    if (-not $ans) { Write-Diag 'ИЗБОР' 'затворен без избор'; return $null }
     $ids = @(ConvertFrom-OptSelection -Ids ($ans -split ',') -Items $Items)
     $script:GuiChosen = $ids.Count
+    Write-Diag 'ИЗБОР' ('{0} от {1}: {2}' -f $ids.Count, @($Items).Count, ((@($Items | Where-Object { $ids -contains $_.Id } | ForEach-Object { '{0} {1}' -f $_.Id, $_.Title })) -join '; '))
     return ,$ids
 }
 function Open-Report {
@@ -20513,6 +21897,8 @@ function Invoke-GuiAction {
     $script:GuiChosen = 0
     $began = Get-Date
     $title = [string](@($script:GuiActions | Where-Object { $_.Name -eq $Name } | ForEach-Object { $_.Title })[0])
+    if (-not $title) { $title = [string]@{ measure = 'Резултат от оптимизацията'; 'setup-continue' = 'Автоматична настройка на драйверите'; afterupgrade = 'Надстройване до Windows 11 - резултат' }[$Name] }
+    Write-DiagErrors 'преди задачата'
     Write-Diag 'ЗАДАЧА' ('Начало: {0} ({1})' -f $title, $Name)
     try {
         switch ($Name) {
@@ -20582,6 +21968,12 @@ function Invoke-GuiAction {
             'afterupgrade' { Invoke-AfterWin11Upgrade }
             'measure' { Start-MeasureAfterMode }
             'selftest' { Invoke-SelfTest }
+            'version' { Start-AppVersionFlow }
+            'appcheck' { Start-AppUpdateFlow }
+            'appupdate' { Start-AppUpdateFlow -Go }
+            'appinstall' { Start-AppInstallFlow }
+            'appback' { Start-AppBackFlow }
+            'appremove' { Start-AppRemoveFlow }
             'health' { Start-HealthCheck }
             'clean' { Start-CleanupFlow }
             'repair' { Start-RepairFlow }
@@ -20603,6 +21995,7 @@ function Invoke-GuiAction {
             'nettest' { Start-NetTestFlow }
             'gamemode' { Start-GameModeFlow }
             'colors' { Start-ColorFlow }
+            'display' { Start-DisplayFlow }
             'privacy' { Start-PrivacyFlow }
             'onedriveedge' { Start-OneDriveEdgeFlow }
         }
@@ -20612,6 +22005,7 @@ function Invoke-GuiAction {
     } finally {
         Hide-WaitKeys
         Clear-StepInfo
+        Write-DiagErrors $title
         [PCOptimizerNative.Diag]::Write('ЗАДАЧА', ('Край: {0} ({1}) след {2}' -f $title, $Name, (Format-Clock ((Get-Date) - $began).TotalSeconds)))
         # отбелязва промяната за „Преди и след“
         if ($script:GuiChosen -gt 0 -and @('optimize', 'startup', 'tune', 'undo', 'uninstall', 'onedriveedge', 'powerplan', 'apps', 'updates') -contains $Name) { Add-ChangeMark $Name $script:GuiChosen }
@@ -20863,7 +22257,7 @@ function Test-GuiLow {
 function Test-GuiSlimList {
     # Списък за избор на нисък прозорец: мястото е за самите карти
     $g = $script:Gui
-    return ([string]$g.View -eq 'select' -and [bool]$g.SelId -and @('map', 'color') -notcontains [string]$g.SelMode -and (Test-GuiLow))
+    return ([string]$g.View -eq 'select' -and [bool]$g.SelId -and @('map', 'color', 'display') -notcontains [string]$g.SelMode -and (Test-GuiLow))
 }
 
 function Set-GuiHead {
@@ -21002,7 +22396,7 @@ function Set-GuiSelLayout {
     # Списъците за избор: на нисък прозорец всичко около картите се събира в по един ред, а на най-малкия
     # търсенето и разделите се превъртат заедно с картите
     $g = $script:Gui
-    $list = (@('map', 'color') -notcontains [string]$g.SelMode)
+    $list = (@('map', 'color', 'display') -notcontains [string]$g.SelMode)
     $roll = ([bool]$g.SelTight -and $list)
     if ($roll -ne [bool]$g.SelRoll) {
         $g.SelRoll = $roll
@@ -21031,7 +22425,7 @@ function Set-GuiSelLayout {
 function Set-GuiSelHead {
     # Уводът, числата и бележката долу: на нисък прозорец са по един ред, „Повече“ ги показва целите
     $g = $script:Gui
-    $list = (@('map', 'color') -notcontains [string]$g.SelMode)
+    $list = (@('map', 'color', 'display') -notcontains [string]$g.SelMode)
     $slim = ([bool]$g.SelLow -and $list)
     $one = ($slim -or [double]$g.SelectView.ActualHeight -lt 620)
     if ($one) { $g.SelNote.TextWrapping = 'NoWrap'; $g.SelNote.TextTrimming = 'CharacterEllipsis' } else { $g.SelNote.TextWrapping = 'Wrap'; $g.SelNote.TextTrimming = 'None' }
@@ -21160,7 +22554,7 @@ function Set-GuiSelBarRow {
     if ($w -lt 10) { return }
     $b = $g.SelBarButtons
     $b.Margin = [System.Windows.Thickness]::new(0)
-    $slim = ([bool]$g.SelLow -and $w -lt 1080 -and @('map', 'color') -notcontains [string]$g.SelMode)
+    $slim = ([bool]$g.SelLow -and $w -lt 1080 -and @('map', 'color', 'display') -notcontains [string]$g.SelMode)
     foreach ($x in $b.Children) { if ($slim) { $x.Padding = [System.Windows.Thickness]::new(12, 7, 12, 8); $x.FontSize = 13.5 } else { $x.ClearValue([System.Windows.Controls.Control]::PaddingProperty); $x.ClearValue([System.Windows.Controls.Control]::FontSizeProperty) } }
     $b.Measure([System.Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity))
     if ($w - 40 - $b.DesiredSize.Width -lt 330) {
@@ -22049,6 +23443,38 @@ function Set-GuiSideCompact {
     foreach ($k in @($g.NavParts.Keys)) { $g.NavParts[$k].Text.Visibility = $v }
 }
 
+function Get-GuiLabel {
+    # Надписът на бутон или карта - за лога
+    param($El, [int]$Depth = 0)
+    if ($null -eq $El -or $Depth -gt 7) { return '' }
+    if ($El -is [string]) { return $El }
+    if ($El -is [System.Windows.Controls.TextBlock]) { $t = [string]$El.Text; if ($t -and [int]$t[0] -ge 0xE000 -and [int]$t[0] -le 0xF8FF) { return '' }; return $t }
+    if ($El -is [System.Windows.Controls.TextBox] -or $El -is [System.Windows.Controls.PasswordBox]) { return '' }
+    $kids = @()
+    if ($El -is [System.Windows.Controls.ContentControl]) { $kids = @($El.Content) }
+    elseif ($El -is [System.Windows.Controls.Panel]) { $kids = @($El.Children) }
+    elseif ($El -is [System.Windows.Controls.Decorator]) { $kids = @($El.Child) }
+    foreach ($k in $kids) { $t = ([string](Get-GuiLabel $k ($Depth + 1))).Trim(); if ($t.Length -ge 1) { return $t } }
+    return ''
+}
+
+function Write-GuiClick {
+    # Всяко натискане в прозореца - за да се вижда в лога какво е правено преди проблема
+    param($El)
+    try {
+        if ($El -is [System.Windows.Controls.Primitives.RepeatButton]) { return }
+        $t = ([string](Get-GuiLabel $El) -replace '\s+', ' ').Trim()
+        if (-not $t) { $t = [string][System.Windows.Automation.AutomationProperties]::GetName($El) }
+        if (-not $t -and $El.ToolTip -is [string]) { $t = [string]$El.ToolTip }
+        if (@('LogButton', 'AskLog', 'ActSaveLog') -contains [string]$El.Name) { $t = 'Лог' }   # надписът вече се е сменил на „Записвам...“
+        if ($t.Length -gt 90) { $t = $t.Substring(0, 90) + '...' }
+        $on = ''
+        if ($El -is [System.Windows.Controls.Primitives.ToggleButton]) { $on = ' → ' + $(if ($El.IsChecked) { 'включено' } else { 'изключено' }) }
+        $id = [string]$El.Name; if (-not $id -and $El.Tag -is [string]) { $id = [string]$El.Tag }
+        Write-Diag 'КЛИК' ('„{0}“{1}{2}' -f $t, $on, $(if ($id) { ' (' + $id + ')' } else { '' }))
+    } catch { }
+}
+
 function Show-GuiMessage {
     # Въпрос или съобщение в стила на програмата. Връща 'Yes'/'No', 'OK'/'Cancel' - като стандартния прозорец на Windows.
     param([string]$Text, [string]$Title = '', [string]$Buttons = 'OK', [string]$Icon = 'Information', [string]$Yes = '', [string]$No = '')
@@ -22080,6 +23506,7 @@ function Show-GuiMessage {
             'Error' { $st = @(0xE783, $p.ERR, $p.ERRSOFT, 'Нещо се обърка') }
         }
         if (-not $Title) { $Title = $st[3] }
+        Write-Diag 'СЪОБЩЕНИЕ' ('„{0}“ {1}' -f $Title, (($Text -replace '\s*\r?\n\s*', ' / ').Trim()))
         $head = [System.Windows.Controls.StackPanel]::new()
         $head.Orientation = 'Horizontal'
         $ib = New-GuiIconTile $st[0] 40
@@ -22131,6 +23558,7 @@ function Show-GuiMessage {
             if ($Icon -ne 'Information') { try { [System.Media.SystemSounds]::Asterisk.Play() } catch { } }
             [void]$w.ShowDialog()
         } finally { $g.DimCover.Visibility = 'Collapsed' }
+        Write-Diag 'ОТГОВОР' ('{0} на „{1}“' -f [string]$w.Tag, $Title)
         return [string]$w.Tag
     } catch {
         Write-Log ('Съобщението не можа да се нарисува: ' + $_.Exception.Message) 'WARN'
@@ -22231,6 +23659,7 @@ function Set-GuiView {
             $g.TitleText.Text = $g.CurrentTitle
             $sub = 'Чака твоя избор - нищо не се променя, докато не натиснеш бутон.'
             if ($g.SelMode -eq 'color') { $sub = 'Сменя се на живо, докато гледаш. Остава само ако натиснеш „Запази“.' }
+            if ($g.SelMode -eq 'display') { $sub = 'Проба за 15 секунди - остава само със „Запази“.' }
             if (-not $g.CloseRequested) { $g.SubtitleText.Text = $sub }
         }
         default {
@@ -22239,6 +23668,8 @@ function Set-GuiView {
             if ($g.SelId) { $g.ActivityButton.Visibility = 'Visible' }
         }
     }
+    $seen = ('{0} / {1}{2}' -f $View, $g.TitleText.Text, $(if ($g.Handle -and $g.HandleKind -eq 'action') { ' (върви „' + $g.CurrentTitle + '“)' } else { '' }))
+    if ($seen -ne [string]$g.LogSeen) { $g.LogSeen = $seen; Write-Diag 'ЕКРАН' $seen }
     # тънката лента горе - само когато нещо работи, а ти гледаш друг екран
     if ($g.Handle -and ($View -eq 'home' -or $View -eq 'section')) { $g.Progress.Visibility = 'Visible' } else { $g.Progress.Visibility = 'Collapsed' }
     Update-GuiCloseTask
@@ -22375,12 +23806,23 @@ function Close-GuiTask {
     try { [void]$g.PS.BeginStop($null, $null) } catch { }
 }
 
+function Set-GuiLogButton {
+    # Празно = готов за натискане; иначе показва, че записва
+    param([string]$Text)
+    $g = $script:Gui
+    $busy = [bool]$Text
+    $g.LogButton.IsEnabled = -not $busy; $g.AskLog.IsEnabled = -not $busy; $g.ActSaveLog.IsEnabled = -not $busy
+    if ($busy) { $g.LogButton.Content = New-GuiIconLabel $Text 0xE74E; $g.AskLog.Content = $Text; $g.ActSaveLog.Content = $Text }
+    else { $g.LogButton.Content = New-GuiIconLabel 'Лог' 0xE74E; $g.AskLog.Content = 'Запази лог'; $g.ActSaveLog.Content = 'Запази лог' }
+}
+
 function Start-GuiLogPack {
     # „Запази лог“ - прави се в отделна нишка: работи и докато върви задача, дори тя да е забила
     $g = $script:Gui
     if ($g.LogPack) { return }
     $g.SubtitleText.Text = 'Събирам логовете в един файл...'
-    if ($g.ActSaveLog) { $g.ActSaveLog.IsEnabled = $false; $g.ActSaveLog.Content = 'Записвам...' }
+    Set-GuiLogButton 'Записвам...'
+    Write-DiagErrors 'прозорец'
     Write-Diag 'ЛОГ' ('Поискан е файл за помощ. Изглед: {0}, задача: {1}, състояние: {2} / {3}' -f $g.View, $g.CurrentTitle, $g.ActState.Text, $g.ActStateSub.Text)
     $rs = [runspacefactory]::CreateRunspace()
     $rs.Open()
@@ -22395,10 +23837,10 @@ function Update-GuiLogPack {
     $g = $script:Gui
     $k = $g.LogPack
     if (-not $k) { return }
-    $late = (((Get-Date) - $k.Start).TotalSeconds -gt 120)
+    $late = (((Get-Date) - $k.Start).TotalSeconds -gt 240)
     if (-not $k.Handle.IsCompleted -and -not $late) { return }
     $g.LogPack = $null
-    if ($g.ActSaveLog) { $g.ActSaveLog.IsEnabled = $true; $g.ActSaveLog.Content = 'Запази лог' }
+    Set-GuiLogButton ''
     $r = $null; $err = ''
     if ($late) { $err = 'Windows не върна данните навреме.'; try { [void]$k.PS.BeginStop($null, $null) } catch { } }
     else {
@@ -22420,10 +23862,11 @@ function Show-GuiPackResult {
         return
     }
     $nl = [Environment]::NewLine
-    $msg = ('На работния плот е: {0}' -f (Split-Path -Leaf $x.File)) + $nl + $nl +
-        'Вътре са логовете на програмата, на winget и на инсталаторите от последните 7 дни, грешките на програмите в Windows и списък на работещите програми.' + $nl + $nl +
-        'Потребителското име, името на компютъра, имейлите и ключовете са скрити. Нищо не е изпратено - прати файла сам, ако ти трябва помощ.'
-    if ((Show-GuiMessage -Title 'Файлът за помощ е готов' -Text $msg -Buttons 'YesNo' -Icon 'Question' -Yes 'Покажи файла' -No 'Добре') -eq 'Yes') {
+    $size = ''; try { $size = (' ({0})' -f (Format-Size (Get-Item -LiteralPath $x.File).Length)) } catch { }
+    $msg = ('Файлът е: {0}{1}' -f (Split-Path -Leaf $x.File), $size) + $nl + $nl +
+        ('Вътре е целият ти престой, откакто отвори програмата в {0:HH:mm}: екрани, натискания, списъци, избор, промени, процеси и грешки. Има и предишните пускания, логовете на winget и инсталаторите, грешките, записани от Windows, хардуерът, инсталираните програми и отчетите.' -f $(if ($script:Gui.ShownAt) { $script:Gui.ShownAt } else { Get-Date })) + $nl + $nl +
+        'Потребителското име, името на компютъра, имейлите и ключовете са скрити, а паролите и текстът, който пишеш, изобщо не се записват. Нищо не е изпратено - прати файла сам, ако ти трябва помощ.'
+    if ((Show-GuiMessage -Title 'Логът е готов' -Text $msg -Buttons 'YesNo' -Icon 'Question' -Yes 'Покажи файла' -No 'Добре') -eq 'Yes') {
         try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"{0}"' -f $x.File) } catch { }
     }
 }
@@ -22433,7 +23876,14 @@ function Skip-GuiStep {
     $g = $script:Gui
     $st = $g.Sync.Step
     if (-not $st) { return }
-    if (-not $st.Alert) {
+    if ($st.Work) {
+        # работи в момента: спирането по средата оставя програмата наполовина обновена
+        $nl = [Environment]::NewLine
+        $r = Show-GuiMessage -Title ('„{0}“ се инсталира в момента' -f $st.Name) -Text (('Инсталаторът не е забил. {0}' -f $st.Work) + $nl + $nl + 'Големите програми отнемат 5-10 минути. Ако го спра сега, програмата може да остане наполовина обновена и да трябва да я обновиш пак.' + $nl + $nl + 'Ако наистина забие, го спирам сам и продължавам нататък.') -Buttons 'YesNo' -Icon 'Warning' -Yes 'Изчакай я' -No 'Спри я все пак'
+        if ($r -ne 'No') { return }
+        $now = $g.Sync.Step
+        if (-not $now -or $now.Name -ne $st.Name) { return }
+    } elseif (-not $st.Alert) {
         $r = Show-GuiMessage -Title ('Да пропусна ли „{0}“?' -f $st.Name) -Text ('Инсталаторът ѝ ще бъде спрян и продължавам със следващата програма.' + [Environment]::NewLine + [Environment]::NewLine + 'Ако тъкмо записва файлове, програмата може да остане наполовина обновена - тогава я обнови пак.') -Buttons 'YesNo' -Icon 'Warning' -Yes 'Пропусни я' -No 'Изчакай я'
         if ($r -ne 'Yes') { return }
         $now = $g.Sync.Step
@@ -22783,6 +24233,10 @@ function Update-GuiFromWorker {
     }
     if ($g.Handle -and $g.HandleKind -eq 'action') { Update-GuiActivityTimer }
     if ($g.LogPack) { Update-GuiLogPack }
+    if ($g.Ready -and $g.ReadyAt) {
+        # грешка тук не бива да спира показването на задачите
+        try { if ($script:VersionCheck) { Update-GuiVersionCheck } elseif (((Get-Date) - $g.ReadyAt).TotalSeconds -gt 2) { Start-GuiVersionCheck } } catch { $script:VersionCheck = @{ Done = $true }; Register-GuiError $_ 'проверка за нова версия' }
+    }
     if ($g.StopAt -and $g.Handle -and -not $g.Handle.IsCompleted -and ((Get-Date) - $g.StopAt).TotalSeconds -gt 25) { Reset-GuiWorker; return }
 
     if ($g.CloseRequested -and $g.Handle -and -not $g.StoppedByUser) { Invoke-GuiCloseAnswer }
@@ -22884,6 +24338,9 @@ function Update-GuiFromWorker {
         $g.CloseRequested = $false
         if (-not $g.SelId) { $g.SelData = $null; $g.MapCanvas = $null }
         Update-GuiCloseTask
+        if ($s.News) { $s.News = $null; $script:AppNews = $null; Show-GuiNews }
+        $rl = $s.Relaunch
+        if ($rl) { $s.Relaunch = $null; $script:Relaunch = $rl; $script:StagedVersion = ''; $g.Window.Close(); return }
         if ($next -and -not $stopped -and -not $asked -and -not $g.Handle) { Start-GuiAction $next }
         elseif (-not $g.Handle -and -not $g.PromptId -and (Test-GuiDark (Get-GuiThemeChoice)) -ne [bool]$g.Palette.Dark) { Restart-GuiWindow }
     }
@@ -23643,6 +25100,7 @@ function Show-GuiSelection {
     $p = $g.Palette
     if ($mode -eq 'map') { Show-GuiMap $Req; return }
     if ($mode -eq 'color') { Show-GuiColor $Req; return }
+    if ($mode -eq 'display') { Show-GuiDisplay $Req; return }
     $g.SelSearchBox.Visibility = 'Visible'
 
     # показатели
@@ -24542,10 +26000,7 @@ function Start-Gui {
     Add-Type -AssemblyName @('PresentationFramework', 'PresentationCore', 'WindowsBase') -ErrorAction Stop
     try { Add-Type -AssemblyName 'System.Drawing' -ErrorAction Stop } catch { }
     $pal = Get-GuiPalette
-    $xaml = $script:GuiXaml
-    $pal['ACCENT0'] = '#00' + ([string]$pal.ACCENT).TrimStart('#')
-    foreach ($k in @($pal.Keys)) { if ($pal[$k] -is [string]) { $xaml = $xaml.Replace('{' + $k + '}', $pal[$k]) } }
-    $window = [Windows.Markup.XamlReader]::Parse($xaml)
+    $window = New-GuiWindowFromXaml $pal
 
     $g = @{ Window = $window; Palette = $pal; Ready = $false; Handle = $null; PS = $null; HandleKind = ''; PromptId = $null; AnsweredId = $null; WaitSig = $null
         LastInfo = $null; AppendToLast = $false; IconCache = @{}; IconQueue = (New-Object System.Collections.ArrayList); IconWait = @{}; Lifted = (New-Object System.Collections.ArrayList); CardCache = @{}; CardNotes = @{}; CurrentTitle = ''; Titles = @{}; ActionButtons = @(); InitialAction = $InitialAction }
@@ -24555,12 +26010,12 @@ function Start-Gui {
             'AskOverlay', 'AskTask', 'AskText', 'AskContextBox', 'AskContextScroll', 'AskContext', 'AskInput', 'AskHint', 'AskButtons',
             'ReportButton', 'SelectView', 'SelMetrics', 'SelIntro', 'SelSearch', 'SelSearchHint', 'SelTabs',
             'SelOnlyRec', 'SelHideUsed', 'SelScroll', 'SelList', 'SelBarButtons', 'SelCount', 'SelNote', 'SelPicked', 'SelPickedList', 'SelPickedHead', 'SelPickedScroll',
-            'NavBottom', 'SectionView', 'SectionCards', 'SectionEmpty', 'ShotButton', 'ThemeButton', 'SelBarGrid', 'SelStrip', 'SelSearchBox',
+            'NavBottom', 'SectionView', 'SectionCards', 'SectionEmpty', 'LogButton', 'AskLog', 'ShotButton', 'ThemeButton', 'SelBarGrid', 'SelStrip', 'SelSearchBox',
             'HeroTitle', 'HeroSub', 'HeroMain', 'HeroAlt', 'HeroGauges', 'DialT', 'DialV', 'DialNum', 'DialSub',
             'GCpuT', 'GCpuV', 'GCpuN', 'GRamT', 'GRamV', 'GRamN', 'GRamS', 'GDiskT', 'GDiskV', 'GDiskN', 'GDiskL', 'GDiskS',
             'ActSpin', 'ActSpinArc', 'ActSparkBox', 'ActMore', 'ActPct', 'ActDone', 'ActDoneIcon', 'ActPhase', 'ActStep', 'ActDetail', 'ActTime', 'ActCounter', 'ActBar',
             'ActOk', 'ActWarn', 'ActErr', 'ActTabFlow', 'ActTabLog', 'ActScroll', 'ActList', 'LogHost',
-            'HeroCard', 'HomeInfo', 'ActHero',
+            'HeroCard', 'HomeInfo', 'ActHero', 'NewsBar', 'NewsIcon', 'NewsTitle', 'NewsText', 'NewsList', 'NewsMain', 'NewsAlt',
             'ActSide', 'ActSideBody', 'ActIconBox', 'ActWords', 'ActCounts', 'ActClock', 'ActBtns', 'ActMini', 'ActMoreBtn', 'ActTabs', 'ActTop', 'ActCopy', 'ActWideBtn', 'ActWideIcon', 'ActWideText',
             'HeadBar', 'HeadRight', 'SelMini', 'SelIntroMore', 'SelTop', 'SelBody', 'SelBar', 'SelDense', 'SelPickedBtn',
             'ActLive', 'ActTaskMgr', 'ActKill', 'ActSkip', 'ActSaveLog', 'ActPulse', 'ActState', 'ActStateSub', 'ActMetrics', 'ActVProc', 'ActSProc', 'ActVCpu', 'ActSCpu',
@@ -24573,7 +26028,17 @@ function Start-Gui {
     $g.Titles['setup-continue'] = 'Автоматична настройка на драйверите'
     $g.Titles['afterupgrade'] = 'Надстройване до Windows 11 - резултат'
     $g.Titles['measure'] = 'Резултат от оптимизацията'
+    $g.Titles['appcheck'] = 'Обновяване на PC Optimizer'
+    $g.Titles['appupdate'] = 'Обновяване на PC Optimizer'
+    $g.Titles['appinstall'] = 'Инсталиране на PC Optimizer'
+    $g.Titles['appback'] = 'Предишната версия'
+    $g.Titles['appremove'] = 'Премахване на PC Optimizer'
     $g.LogoArc.Data = Get-GuiArc 18 18 14 270
+    try {
+        # иконата на инсталираната програма - и на лентата със задачите
+        $ico = Join-Path (Get-SelfDir) 'PCOptimizer.ico'
+        if ((Test-AppInstalled) -and (Test-Path -LiteralPath $ico)) { $window.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([uri]$ico, 'None', 'OnLoad') }
+    } catch { }
     $g.VersionText.Text = 'версия ' + $script:AppVersion
     $g.LogBox.Document.PagePadding = [System.Windows.Thickness]::new(0)
     $g.SubtitleText.Text = 'Зареждане...'
@@ -24601,7 +26066,7 @@ function Start-Gui {
         if ($gg.SectionView.ActualWidth -lt 760) { $cols = 1 }
         if ($gg.SectionCards.Columns -ne $cols) { $gg.SectionCards.Columns = $cols }
     })
-    foreach ($hb in @($g.HeroMain, $g.HeroAlt)) {
+    foreach ($hb in @($g.HeroMain, $g.HeroAlt, $g.NewsMain)) {
         $hb.Add_Click({ Start-GuiAction ([string]$this.Tag) })
         $g.ActionButtons += $hb
     }
@@ -24616,8 +26081,11 @@ function Start-Gui {
     })
     Update-GuiHero
     $g.TitleText.Text = [string]$g.Greeting
-    foreach ($el in @($g.HeroCard, $g.HomeInfo, $g.ActHero, $g.SelStrip)) { Add-GuiHoverLift $el }
+    foreach ($el in @($g.NewsBar, $g.HeroCard, $g.HomeInfo, $g.ActHero, $g.SelStrip)) { Add-GuiHoverLift $el }
     [void]$g.InfoGrid.Children.Add((New-GuiText 'Зареждам данните за компютъра...' 13 $pal.MUTED 'Normal' 0))
+    $g.NewsAlt.Add_Click({ Hide-GuiNews })
+    $g.VersionText.Add_MouseLeftButtonUp({ if ($script:AppNews -and $script:AppNews.Kind -eq 'update') { $gg = $script:Gui; Show-GuiSection 'home'; Show-GuiNews; $gg.HomeView.ScrollToTop() } })
+    Show-GuiNews
     $g.ActTabFlow.Add_Click({ Set-GuiActTab 'flow' })
     $g.ActTaskMgr.Add_Click({ try { Start-Process -FilePath 'taskmgr.exe' } catch { } })
     $g.ActKill.Add_Click({ Stop-GuiLiveProcess })
@@ -24651,7 +26119,7 @@ function Start-Gui {
         $gg = $script:Gui
         $b = $gg.SelBarButtons
         if ($gg.SelMetricCount) {
-            $mc = [int][math]::Max(1, [math]::Min($gg.SelMetricCount, [math]::Floor($gg.SelectView.ActualWidth / $(if ($gg.SelLow -and $gg.SelMode -ne 'color' -and $gg.SelMode -ne 'map') { 190 } else { 165 }))))
+            $mc = [int][math]::Max(1, [math]::Min($gg.SelMetricCount, [math]::Floor($gg.SelectView.ActualWidth / $(if ($gg.SelLow -and @('map', 'color', 'display') -notcontains $gg.SelMode) { 190 } else { 165 }))))
             if ($gg.SelMetrics.Columns -ne $mc) { $gg.SelMetrics.Rows = 0; $gg.SelMetrics.Columns = $mc }
         }
         Set-GuiSelBarRow
@@ -24685,7 +26153,7 @@ function Start-Gui {
         if ($script:DiagCrash) {
             $what = ''
             if ($script:DiagCrash.Task) { $what = (' по време на „{0}“' -f ($script:DiagCrash.Task -replace '\s*\(\w+\)$', '')) }
-            $script:GuiHomeText = ('Миналия път програмата спря неочаквано{0}. „Помощ → Файл за помощ“ записва какво е станало.' -f $what)
+            $script:GuiHomeText = ('Миналия път програмата спря неочаквано{0}. „Помощ → Файл за помощ“ или бутонът „Лог“ горе записва какво е станало.' -f $what)
         }
         # по-рядко спиране на всичко за чистене на паметта, докато задачите работят
         try { [System.Runtime.GCSettings]::LatencyMode = 'SustainedLowLatency' } catch { }
@@ -24697,6 +26165,7 @@ function Start-Gui {
     $g.DashTimer = $dash
     $window.Add_KeyDown({
         if ($_.Key -eq 'F12') { Save-GuiScreenshot; $_.Handled = $true; return }
+        if ($_.Key -eq 'L' -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) { Start-GuiLogPack; $_.Handled = $true; return }
         if ($_.Key -eq 'K' -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) {
             if ($script:Gui.AskOverlay.Visibility -ne 'Visible') {
                 Open-GuiSearch
@@ -24707,6 +26176,10 @@ function Start-Gui {
     })
     Set-GuiShotButtonText ''
     $g.ShotButton.Add_Click({ Save-GuiScreenshot })
+    Set-GuiLogButton $(if ($g.LogPack) { 'Записвам...' } else { '' })
+    $g.LogButton.Add_Click({ Start-GuiLogPack }); $g.AskLog.Add_Click({ Start-GuiLogPack })
+    $window.AddHandler([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent, [System.Windows.RoutedEventHandler]{ param($src, $e) if ($e.OriginalSource -is [System.Windows.Controls.Primitives.ButtonBase]) { Write-GuiClick $e.OriginalSource } }, $true)
+    $window.Add_StateChanged({ Write-Diag 'ЕКРАН' ('прозорецът е ' + @{ Normal = 'в нормален размер'; Minimized = 'минимизиран'; Maximized = 'на цял екран' }[[string]$this.WindowState]) })
     Update-GuiThemeButton
     $g.ThemeButton.Add_Click({ Show-GuiThemeMenu })
 
@@ -24859,6 +26332,617 @@ function Start-GuiSafe {
 }
 
 # ============================================================================
+#  ИНСТАЛИРАНЕ И ОБНОВЯВАНЕ НА САМАТА ПРОГРАМА
+#  Новите версии са в GitHub: update.json казва коя е последната и какъв е отпечатъкът (SHA-256) на всеки файл.
+#  Ред: проверка -> теглене в защитена папка -> отпечатък -> проба на новия файл -> копие на старата -> смяна.
+#  Ако новата версия не стигне до работещ прозорец, при следващото пускане старата се връща сама.
+# ============================================================================
+$script:InstallDir  = Join-Path $(if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }) 'PC Optimizer'
+$script:InstallKey  = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PCOptimizer'
+$script:UpdateUrl   = 'https://raw.githubusercontent.com/evolutiondevil-coder/pc-optimizer/main/'
+$script:UpdateDir   = Join-Path $script:AppDir 'Update'
+$script:UpdateFile  = Join-Path $script:AppDir 'update.json'
+$script:AppFiles    = @('README.txt', 'Save-Log.bat', 'Start-PCOptimizer.bat', 'PCOptimizer.ps1')   # самата програма - последна
+$script:Relaunch    = $null
+$script:AppNews     = $null
+$script:StagedVersion = ''
+
+function Get-SelfDir {
+    # Папката, от която наистина е пусната програмата
+    if ($script:ScriptPath) { return (Split-Path -Parent $script:ScriptPath) }
+    return ''
+}
+
+function Test-SameDir {
+    param([string]$A, [string]$B)
+    if (-not $A -or -not $B) { return $false }
+    return ($A.TrimEnd('\') -eq $B.TrimEnd('\'))
+}
+
+function Test-AppInstalled {
+    # Пусната ли е инсталираната програма (а не копие от папка или флашка)
+    return (Test-SameDir (Get-SelfDir) $script:InstallDir)
+}
+
+function Test-AppCanUpdate {
+    # Копието в папката с данните го пускат планираните задачи - него го сменя самата програма
+    return ([bool](Get-SelfDir) -and (Split-Path -Leaf $script:ScriptPath) -eq 'PCOptimizer.ps1' -and -not (Test-SameDir (Get-SelfDir) $script:AppDir))
+}
+
+function Get-ScriptVersion {
+    # Версията, записана в началото на файла; празно, ако не е PC Optimizer
+    param([string]$File)
+    try {
+        $fs = [System.IO.File]::Open($File, 'Open', 'Read', 'ReadWrite')
+        try { $b = New-Object byte[] 32768; $n = $fs.Read($b, 0, $b.Length) } finally { $fs.Close() }
+        $m = [regex]::Match([System.Text.Encoding]::UTF8.GetString($b, 0, $n), "(?m)^\`$script:AppVersion\s*=\s*'(\d+(?:\.\d+){1,3})'")
+        if ($m.Success) { return $m.Groups[1].Value }
+    } catch { }
+    return ''
+}
+
+function Test-NewerVersion {
+    param([string]$A, [string]$B)
+    try { return ([version]$A -gt [version]$B) } catch { return $false }
+}
+
+function Get-FileSha {
+    param([string]$File)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($File)
+    try { return ([BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '') } finally { $fs.Close(); $sha.Dispose() }
+}
+
+function Get-PowerShellExe { return (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') }
+
+function Get-UpdateConfig {
+    $c = @{ Mode = 'ask'; NoInvite = $false; Bad = @(); Pending = $null; Previous = $null; Checked = ''; Latest = '' }
+    try {
+        $j = Get-Content -LiteralPath $script:UpdateFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+        foreach ($k in @($c.Keys)) { if ($null -ne $j.$k) { $c[$k] = $j.$k } }
+    } catch { }
+    if (@('ask', 'auto', 'off') -notcontains [string]$c.Mode) { $c.Mode = 'ask' }
+    $c.Bad = @($c.Bad | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    return $c
+}
+
+function Set-UpdateConfig {
+    # Сменя само изброеното - прозорецът и задачите отзад пишат в един и същ файл
+    param([hashtable]$Values)
+    $c = Get-UpdateConfig
+    foreach ($k in $Values.Keys) { $c[$k] = $Values[$k] }
+    Write-TextFileAtomic -Path $script:UpdateFile -Text (ConvertTo-Json -InputObject ([pscustomobject]$c) -Depth 5)
+}
+
+# --- тези работят и сами, в отделна нишка: не ползват нищо друго от програмата
+function Get-WebBytes {
+    param([string]$Url, [int]$Max = 20971520, [int]$TimeoutMs = 15000)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]3072
+    $rq = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create($Url)
+    $rq.UserAgent = 'PCOptimizer'; $rq.Timeout = $TimeoutMs; $rq.ReadWriteTimeout = $TimeoutMs
+    $rq.AutomaticDecompression = [System.Net.DecompressionMethods]'GZip, Deflate'
+    try { if ($rq.Proxy) { $rq.Proxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials } } catch { }
+    $end = (Get-Date).AddSeconds(180)
+    $rs = $rq.GetResponse()
+    try {
+        $in = $rs.GetResponseStream(); $ms = New-Object System.IO.MemoryStream; $b = New-Object byte[] 65536
+        while (($n = $in.Read($b, 0, $b.Length)) -gt 0) {
+            $ms.Write($b, 0, $n)
+            if ($ms.Length -gt $Max) { throw 'файлът е по-голям от очакваното' }
+            if ((Get-Date) -gt $end) { throw 'тегленето се проточи твърде много' }
+        }
+        return , $ms.ToArray()
+    } finally { $rs.Close() }
+}
+
+function Read-AppManifest {
+    # Чете update.json и приема само познатите файлове с пълен отпечатък - всичко друго се отказва
+    param([byte[]]$Bytes)
+    $j = $null
+    try { $j = [System.Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { }
+    if (-not $j -or [string]$j.version -notmatch '^\d{1,4}(\.\d{1,4}){1,3}$') { throw 'данните за новата версия не се четат' }
+    $files = @()
+    foreach ($f in @($j.files)) {
+        if (@('PCOptimizer.ps1', 'Start-PCOptimizer.bat', 'Save-Log.bat', 'README.txt') -cnotcontains [string]$f.name) { continue }
+        if ([string]$f.sha256 -notmatch '^[0-9A-Fa-f]{64}$' -or [long]$f.size -le 0 -or [long]$f.size -gt 20971520) { throw ('липсва отпечатъкът на {0}' -f $f.name) }
+        $files += [pscustomobject]@{ Name = [string]$f.name; Sha = ([string]$f.sha256).ToUpperInvariant(); Size = [long]$f.size }
+    }
+    if (@($files | Where-Object { $_.Name -eq 'PCOptimizer.ps1' }).Count -ne 1) { throw 'в данните за новата версия липсва програмата' }
+    $notes = @($j.notes | ForEach-Object { $x = ([string]$_ -replace '\s+', ' ').Trim(); if ($x.Length -gt 220) { $x = $x.Substring(0, 217) + '...' }; $x } | Where-Object { $_ } | Select-Object -First 12)
+    return [pscustomobject]@{ Version = [string]$j.version; Date = [string]$j.date; Notes = $notes; Files = $files }
+}
+
+function Save-AppUpdate {
+    # Тегли новата версия в отделна папка и сверява отпечатъка на всеки файл. Връща папката.
+    param([string]$Url, $Manifest, [string]$Root)
+    $dir = Join-Path $Root $Manifest.Version
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }
+    New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+    foreach ($f in $Manifest.Files) {
+        $b = Get-WebBytes -Url ($Url + $f.Name) -Max ($f.Size + 1)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $h = [BitConverter]::ToString($sha.ComputeHash($b)) -replace '-', '' } finally { $sha.Dispose() }
+        if ($b.Length -ne $f.Size -or $h -ne $f.Sha) { throw ('{0} не съвпада с отпечатъка си. Най-често новата версия е качена преди минути и GitHub още я разпространява - опитай пак след 5-10 минути' -f $f.Name) }
+        [System.IO.File]::WriteAllBytes((Join-Path $dir $f.Name), $b)
+    }
+    return $dir
+}
+
+function Test-AppScript {
+    # Ще тръгне ли този файл на ТОЗИ компютър: чете се без грешки, версията е обещаната и пробното пускане минава
+    param([string]$File, [string]$Version, [string]$Exe)
+    $tok = $null; $err = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($File, [ref]$tok, [ref]$err)
+    if (@($err).Count -gt 0) { throw ('новият файл е повреден (ред {0})' -f @($err)[0].Extent.StartLineNumber) }
+    if ((Get-ScriptVersion $File) -ne $Version) { throw 'във файла е записана друга версия' }
+    $si = New-Object System.Diagnostics.ProcessStartInfo($Exe, ('-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "{0}" -Probe' -f $File))
+    $si.UseShellExecute = $false; $si.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($si)
+    try {
+        if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch { }; throw 'пробното пускане не завърши за 2 минути' }
+        if ($p.ExitCode -ne 44) { throw ('пробното пускане не мина (код {0}). Може да я е спряла антивирусна програма' -f $p.ExitCode) }
+    } finally { $p.Dispose() }
+}
+
+function Find-AppUpdate {
+    # Има ли по-нова версия. -Stage: ако има, направо я тегли и пробва, за да е готова.
+    param([string]$Url, [string]$Current, [string[]]$Bad, [switch]$Stage, [string]$Root, [string]$Exe)
+    $r = [pscustomobject]@{ Ok = $false; Newer = $false; Version = ''; Date = ''; Notes = @(); Manifest = $null; Staged = $false; Message = '' }
+    try {
+        $m = Read-AppManifest (Get-WebBytes -Url ($Url + 'update.json') -Max 65536)
+        $r.Manifest = $m; $r.Version = $m.Version; $r.Date = $m.Date; $r.Notes = $m.Notes; $r.Ok = $true
+        $r.Newer = ((Test-NewerVersion $m.Version $Current) -and @($Bad) -notcontains $m.Version)
+    } catch {
+        $x = $_.Exception; while ($x.InnerException) { $x = $x.InnerException }
+        $r.Message = $x.Message; return $r
+    }
+    if ($r.Newer -and $Stage) {
+        try {
+            $dir = Save-AppUpdate -Url $Url -Manifest $m -Root $Root
+            Test-AppScript -File (Join-Path $dir 'PCOptimizer.ps1') -Version $m.Version -Exe $Exe
+            $r.Staged = $true
+        } catch { $r.Message = $_.Exception.Message }
+    }
+    return $r
+}
+# --- край на самостоятелните
+
+function Copy-AppFile {
+    # Сменя един файл „наведнъж“: новият се записва до стария и после заема мястото му - никога половин файл
+    param([string]$From, [string]$To)
+    $tmp = $To + '.new'
+    try {
+        [System.IO.File]::Copy($From, $tmp, $true)
+        [System.IO.File]::SetAttributes($tmp, 'Normal')
+        if ((Get-FileSha $tmp) -ne (Get-FileSha $From)) { throw ('{0} не се записа вярно' -f (Split-Path -Leaf $To)) }
+        try { Unblock-File -LiteralPath $tmp -ErrorAction Stop } catch { }
+        if ([System.IO.File]::Exists($To)) {
+            [System.IO.File]::SetAttributes($To, 'Normal')
+            for ($try = 1; ; $try++) {
+                try { [System.IO.File]::Replace($tmp, $To, [NullString]::Value, $true); break }
+                catch { if ($try -lt 4) { Start-Sleep -Milliseconds 200; continue }; [System.IO.File]::Copy($tmp, $To, $true); break }
+            }
+        } else { [System.IO.File]::Move($tmp, $To) }
+    } finally { if ([System.IO.File]::Exists($tmp)) { try { [System.IO.File]::Delete($tmp) } catch { } } }
+}
+
+function Copy-AppFiles {
+    param([string]$From, [string]$To)
+    if (-not (Test-Path -LiteralPath $To)) { New-Item -ItemType Directory -Path $To -Force -ErrorAction Stop | Out-Null }
+    foreach ($n in $script:AppFiles) {
+        $f = Join-Path $From $n
+        if (Test-Path -LiteralPath $f -PathType Leaf) { Copy-AppFile $f (Join-Path $To $n) }
+    }
+}
+
+function Publish-AppUpdate {
+    # Слага изтеглената и вече пробвана версия на мястото на тази. Старата остава в „previous“.
+    param([string]$Version, [string[]]$Notes = @())
+    $self = Get-SelfDir
+    $dir = Join-Path $script:UpdateDir $Version
+    if ((Get-ScriptVersion (Join-Path $dir 'PCOptimizer.ps1')) -ne $Version) { throw 'изтеглената версия липсва' }
+    $prev = Join-Path $script:UpdateDir 'previous'
+    if (Test-Path -LiteralPath $prev) { Remove-Item -LiteralPath $prev -Recurse -Force -ErrorAction Stop }
+    Copy-AppFiles $self $prev
+    if ((Get-ScriptVersion (Join-Path $prev 'PCOptimizer.ps1')) -ne $script:AppVersion) { throw 'не успях да запазя сегашната версия, затова не сменям нищо' }
+    Set-UpdateConfig @{ Previous = @{ Version = $script:AppVersion; Target = $self }
+        Pending = @{ Target = $self; From = $script:AppVersion; To = $Version; When = (Get-Date).ToString('dd.MM.yyyy HH:mm'); Tries = 0; Notes = @($Notes) } }
+    try { Copy-AppFiles $dir $self }
+    catch {
+        $why = $_.Exception.Message
+        try { Copy-AppFiles $prev $self } catch { }
+        Set-UpdateConfig @{ Pending = $null }
+        throw $why
+    }
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Log ('PC Optimizer е обновен от {0} до {1} в {2}' -f $script:AppVersion, $Version, $self)
+}
+
+function Restore-AppPrevious {
+    # Връща предишната версия. Сегашната повече не се предлага - чак следващата след нея.
+    $c = Get-UpdateConfig
+    $self = Get-SelfDir
+    $prev = Join-Path $script:UpdateDir 'previous'
+    if (-not $c.Previous -or -not (Test-SameDir ([string]$c.Previous.Target) $self)) { throw 'няма запазена предишна версия' }
+    if ((Get-ScriptVersion (Join-Path $prev 'PCOptimizer.ps1')) -ne [string]$c.Previous.Version) { throw 'запазената предишна версия липсва или е повредена' }
+    Copy-AppFiles $prev $self
+    Set-UpdateConfig @{ Pending = $null; Previous = $null; Bad = @(@($c.Bad) + $script:AppVersion | Select-Object -Unique -Last 5) }
+    Remove-Item -LiteralPath $prev -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Log ('PC Optimizer е върнат от {0} на {1}' -f $script:AppVersion, $c.Previous.Version)
+    return [string]$c.Previous.Version
+}
+
+function Test-AppPending {
+    # При пускане след обновяване. $true = миналият път новата версия не тръгна и старата вече е върната.
+    param([switch]$Failed)
+    $c = Get-UpdateConfig
+    $p = $c.Pending
+    if (-not $p -or -not (Test-SameDir ([string]$p.Target) (Get-SelfDir))) { return $false }
+    if ([string]$p.To -ne $script:AppVersion) { Set-UpdateConfig @{ Pending = $null }; return $false }
+    if ($Failed -or [int]$p.Tries -ge 1) {
+        try { $v = Restore-AppPrevious } catch {
+            Write-Log ('Новата версия не тръгна, а старата не може да се върне: ' + $_.Exception.Message) 'ERROR'
+            Set-UpdateConfig @{ Pending = $null }
+            return $false
+        }
+        Show-ExitMessage ('Новата версия {0} не тръгна както трябва на този компютър, затова върнах {1}. Нищо друго не е променено.' -f $script:AppVersion, $v)
+        return $true
+    }
+    $p.Tries = 1 + [int]$p.Tries
+    Set-UpdateConfig @{ Pending = $p }
+    return $false
+}
+
+function Confirm-AppStarted {
+    # Прозорецът е готов: обновяването е успешно. Връща какво е новото, ако това е първото пускане след него.
+    $p = (Get-UpdateConfig).Pending
+    if (-not $p -or [string]$p.To -ne $script:AppVersion -or -not (Test-SameDir ([string]$p.Target) (Get-SelfDir))) { return $null }
+    Set-UpdateConfig @{ Pending = $null }
+    Write-Log ('Обновяването до {0} е успешно - прозорецът се отвори.' -f $script:AppVersion)
+    return $p
+}
+
+function Sync-AppCopies {
+    # Копието за планираните задачи и записът в „Приложения“ да са със същата версия като програмата
+    try {
+        $copy = Join-Path $script:AppDir 'PCOptimizer.ps1'
+        if ((Test-Path -LiteralPath $copy) -and (Test-NewerVersion $script:AppVersion (Get-ScriptVersion $copy))) { [void](Copy-ScriptToAppDir) }
+    } catch { }
+    try {
+        if ((Test-AppInstalled) -and (Test-Path -LiteralPath $script:InstallKey) -and [string](Get-ItemProperty -LiteralPath $script:InstallKey -ErrorAction Stop).DisplayVersion -ne $script:AppVersion) {
+            Set-ItemProperty -LiteralPath $script:InstallKey -Name 'DisplayVersion' -Value $script:AppVersion -ErrorAction Stop
+        }
+    } catch { }
+}
+
+function Start-AppProcess {
+    # Пуска програмата наново - вече с права, затова Windows не пита пак
+    param([string]$File, [string]$Extra = '')
+    $a = ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $File, $Extra).Trim()
+    Start-Process -FilePath (Join-Path $env:windir 'System32\conhost.exe') -ArgumentList $a -WorkingDirectory $env:windir -WindowStyle Hidden | Out-Null
+}
+
+function New-AppIconFile {
+    # Иконата на програмата - нарисувана от самата нея в осем размера
+    param([string]$Path)
+    Add-Type -AssemblyName @('PresentationCore', 'WindowsBase', 'PresentationFramework') -ErrorAction Stop
+    $br = { param($h) $x = [System.Windows.Media.SolidColorBrush]::new([System.Windows.Media.ColorConverter]::ConvertFromString($h)); $x.Freeze(); $x }
+    $ink = & $br '#0B2B31'; $lime = & $br '#C6F135'; $on = & $br '#EAF4F3'
+    $pngs = @()
+    foreach ($s in @(16, 20, 24, 32, 40, 48, 64, 256)) {
+        $dv = [System.Windows.Media.DrawingVisual]::new()
+        $dc = $dv.RenderOpen()
+        $dc.PushTransform([System.Windows.Media.ScaleTransform]::new($s / 36.0, $s / 36.0))
+        $dc.DrawRoundedRectangle($ink, $null, [System.Windows.Rect]::new(0, 0, 36, 36), 8, 8)
+        $pen = [System.Windows.Media.Pen]::new($lime, 5)
+        if ($s -ge 32) { $pen.DashStyle = [System.Windows.Media.DashStyle]::new([double[]]@(0.34, 0.32), 0); $pen.DashCap = 'Flat' }   # на най-малките чертичките се сливат
+        $dc.DrawGeometry($null, $pen, (Get-GuiArc 18 19 11.5 270))
+        $np = [System.Windows.Media.Pen]::new($on, 2.8); $np.StartLineCap = 'Round'; $np.EndLineCap = 'Round'
+        $dc.DrawLine($np, [System.Windows.Point]::new(18, 19), [System.Windows.Point]::new(24, 13))
+        $dc.DrawEllipse($on, $null, [System.Windows.Point]::new(18, 19), 2.6, 2.6)
+        $dc.Pop(); $dc.Close()
+        $rtb = [System.Windows.Media.Imaging.RenderTargetBitmap]::new($s, $s, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
+        $rtb.Render($dv)
+        $enc = [System.Windows.Media.Imaging.PngBitmapEncoder]::new(); $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+        $ms = New-Object System.IO.MemoryStream; $enc.Save($ms)
+        $pngs += , @($s, $ms.ToArray())
+    }
+    $out = New-Object System.IO.MemoryStream; $w = New-Object System.IO.BinaryWriter($out)
+    $w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]$pngs.Count)
+    $at = 6 + 16 * $pngs.Count
+    foreach ($x in $pngs) {
+        $d = [byte]([int]$x[0] % 256)
+        $w.Write($d); $w.Write($d); $w.Write([byte]0); $w.Write([byte]0); $w.Write([uint16]1); $w.Write([uint16]32); $w.Write([uint32]$x[1].Length); $w.Write([uint32]$at)
+        $at += $x[1].Length
+    }
+    foreach ($x in $pngs) { $w.Write([byte[]]$x[1]) }
+    $w.Flush()
+    [System.IO.File]::WriteAllBytes($Path, $out.ToArray())
+    $w.Close()
+}
+
+function Get-AppShortcutPaths {
+    return @((Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'PC Optimizer.lnk'), (Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'PC Optimizer.lnk'))
+}
+
+function Test-AppShortcut {
+    # Наш ли е прекият път: води ли към инсталираната програма
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $b = [System.IO.File]::ReadAllBytes($Path)
+    foreach ($o in 0, 1) { if ([System.Text.Encoding]::Unicode.GetString($b, $o, $b.Length - $o).Contains((Join-Path $script:InstallDir 'PCOptimizer.ps1'))) { return $true } }
+    return $false
+}
+
+function New-AppShortcut {
+    # Пряк път, който направо иска администраторски права („Изпълнявай като администратор“ е отметнато)
+    param([string]$Path)
+    $tmp = Join-Path $env:TEMP ('pco_{0}.lnk' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        $sc = (New-Object -ComObject WScript.Shell).CreateShortcut($tmp)
+        $sc.TargetPath = Join-Path $env:windir 'System32\conhost.exe'
+        $sc.Arguments = ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f (Join-Path $script:InstallDir 'PCOptimizer.ps1'))
+        $sc.WorkingDirectory = $env:windir   # иначе папката е „заета“ и не може да се премахне
+        $sc.WindowStyle = 7
+        $sc.Description = 'PC Optimizer - драйвери, оптимизация и поддръжка на Windows'
+        $ico = Join-Path $script:InstallDir 'PCOptimizer.ico'
+        if (Test-Path -LiteralPath $ico) { $sc.IconLocation = ($ico + ',0') }
+        $sc.Save()
+        $b = [System.IO.File]::ReadAllBytes($tmp)
+        if ($b.Length -lt 76 -or $b[0] -ne 0x4C) { throw 'прекият път не се записа вярно' }
+        $b[0x15] = $b[0x15] -bor 0x20
+        [System.IO.File]::WriteAllBytes($Path, $b)
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+
+function Install-App {
+    # Копира програмата в Program Files, слага иконите и я записва в „Приложения“ на Windows
+    $self = Get-SelfDir
+    if (-not (Test-SameDir $self $script:InstallDir)) { Copy-AppFiles $self $script:InstallDir }
+    $main = Join-Path $script:InstallDir 'PCOptimizer.ps1'
+    if (-not (Test-Path -LiteralPath $main)) { Copy-AppFile $script:ScriptPath $main }
+    if ((Get-ScriptVersion $main) -ne $script:AppVersion) { throw 'програмата не се копира вярно' }
+    Say ('  Копирана в {0}' -f $script:InstallDir) Green
+    $warn = @()
+    $ico = Join-Path $script:InstallDir 'PCOptimizer.ico'
+    try { New-AppIconFile $ico } catch { $warn += 'иконата: ' + $_.Exception.Message }
+    $k = $script:InstallKey
+    if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force -ErrorAction Stop | Out-Null }
+    $size = 0; try { $size = [int]((Get-ChildItem -LiteralPath $script:InstallDir -File | Measure-Object -Property Length -Sum).Sum / 1KB) } catch { }
+    $un = ('"{0}" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{1}" -Uninstall' -f (Join-Path $env:windir 'System32\conhost.exe'), $main)
+    $v = [ordered]@{ DisplayName = 'PC Optimizer'; DisplayVersion = $script:AppVersion; Publisher = 'PC Optimizer'; InstallLocation = $script:InstallDir; DisplayIcon = $ico
+        UninstallString = $un; InstallDate = (Get-Date -Format 'yyyyMMdd') }
+    foreach ($n in $v.Keys) { New-ItemProperty -LiteralPath $k -Name $n -Value ([string]$v[$n]) -PropertyType String -Force -ErrorAction Stop | Out-Null }
+    foreach ($n in @(@('EstimatedSize', $size), @('NoModify', 1), @('NoRepair', 1))) { New-ItemProperty -LiteralPath $k -Name $n[0] -Value ([int]$n[1]) -PropertyType DWord -Force -ErrorAction Stop | Out-Null }
+    Say '  Записана в „Приложения“ на Windows - оттам се и премахва' Green
+    $names = @('менюто „Старт“', 'работния плот'); $i = 0
+    foreach ($p in (Get-AppShortcutPaths)) {
+        try { New-AppShortcut $p; Say ('  Икона: {0}' -f $names[$i]) Green } catch { $warn += ('икона за {0}: {1}' -f $names[$i], $_.Exception.Message) }
+        $i++
+    }
+    foreach ($x in $warn) { Say ('  Не стана {0}' -f $x) Yellow }
+    Sync-AppCopies
+    return
+}
+
+function Get-AppBackground {
+    # Кои малки програми отзад са включени - те спират заедно с премахването
+    $n = @()
+    try { if ((Get-StatsConfig).Enabled) { $n += 'броячът на работния плот' } } catch { }
+    try { if ((Get-GameConfig).Enabled) { $n += 'режимът за игри' } } catch { }
+    if (Test-Path -LiteralPath $script:ColorPlanFile) { $n += 'запазените цветове на монитора' }
+    if (Test-Path -LiteralPath $script:ThemeSchedFile) { $n += 'тъмният режим по часове' }
+    try { if (@(Get-ScheduledTask -TaskName 'PCOptimizer*' -ErrorAction SilentlyContinue | Where-Object { @($script:TaskName, $script:CleanTaskName) -contains $_.TaskName }).Count -gt 0) { $n += 'проверката на драйверите и почистването по график' } } catch { }
+    return $n
+}
+
+function Remove-App {
+    # Маха програмата, иконите, записа ѝ и всичко, което работи отзад. Промените по Windows остават.
+    param([switch]$Data)
+    $bad = @()
+    $steps = [ordered]@{
+        'брояч'  = { if ((Get-StatsConfig).Enabled) { Disable-StatsWidget } }
+        'игри'   = { if ((Get-GameConfig).Enabled) { Disable-GameMode } }
+        'цветове' = {
+            if ((Test-Path -LiteralPath $script:ColorPlanFile) -and (Initialize-ColorNative)) {
+                $plan = [PCOptColor.Plan]::Read($script:ColorPlanFile)
+                if ($plan) {
+                    $plan.On = $false
+                    Write-TextFileAtomic -Path $script:ColorPlanFile -Text ($plan.Text())
+                    [void][PCOptColor.Sig]::Poke([PCOptColor.Sig]::Wake)
+                    for ($i = 0; $i -lt 24 -and [PCOptColor.Sig]::Exists([PCOptColor.Sig]::Wake); $i++) { Start-Sleep -Milliseconds 250 }
+                }
+                foreach ($p in @(Get-ColorWatchProcs)) { try { Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction Stop } catch { } }
+                Remove-Item -LiteralPath $script:ColorFile, $script:ColorPlanFile, $script:ColorLiveFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+        'тъмен режим' = { if (Test-Path -LiteralPath $script:ThemeSchedFile) { Set-ThemeSchedule 'off' } }
+        'задачи' = { Get-ScheduledTask -TaskName 'PCOptimizer*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction Stop }
+        'икони'  = {
+            # само нашите - ако човек е сложил друго със същото име, то остава
+            foreach ($p in @((Get-AppShortcutPaths) + (Join-Path (Get-UserDesktopDir) 'PC Optimizer.lnk') | Select-Object -Unique)) {
+                if (Test-AppShortcut $p) { Remove-Item -LiteralPath $p -Force -ErrorAction Stop }
+            }
+        }
+        'файлове' = {
+            foreach ($n in ($script:AppFiles + 'PCOptimizer.ico')) { $f = Join-Path $script:InstallDir $n; if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } }
+            # папката се маха само ако вътре няма нищо чуждо
+            if ((Test-Path -LiteralPath $script:InstallDir) -and @(Get-ChildItem -LiteralPath $script:InstallDir -Force).Count -eq 0) { Set-Location -LiteralPath $env:windir; [Environment]::CurrentDirectory = $env:windir; Remove-Item -LiteralPath $script:InstallDir -Force -ErrorAction Stop }
+        }
+        'запис'  = { if (Test-Path -LiteralPath $script:InstallKey) { Remove-Item -LiteralPath $script:InstallKey -Recurse -Force -ErrorAction Stop } }
+        'обновяване' = { Remove-Item -LiteralPath $script:UpdateDir, $script:UpdateFile -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($n in $steps.Keys) { try { & $steps[$n] } catch { $bad += ('{0}: {1}' -f $n, $_.Exception.Message) } }
+    if ($Data) { try { if (Test-Path -LiteralPath $script:AppDir) { Remove-Item -LiteralPath $script:AppDir -Recurse -Force -ErrorAction Stop } } catch { $bad += ('данни: {0}' -f $_.Exception.Message) } }
+    return $bad
+}
+
+function Invoke-UninstallMode {
+    # „Приложения“ на Windows -> „Деинсталиране“, или „Премахни“ в самата програма
+    Add-Type -AssemblyName 'PresentationFramework' -ErrorAction Stop
+    try { Set-ConsoleWindowVisible $false } catch { }
+    $nl = [Environment]::NewLine
+    $mutex = New-Object System.Threading.Mutex($false, 'Global\PCOptimizer_SingleInstance')
+    $own = $false
+    try { $own = $mutex.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $own = $true }
+    if (-not $own) { [void][System.Windows.MessageBox]::Show('PC Optimizer още работи. Затвори го и опитай пак.', 'PC Optimizer', 'OK', 'Warning'); return }
+    try {
+        $t = 'Да премахна ли PC Optimizer от този компютър?' + $nl + $nl + 'Промените, които си направил по Windows с него, остават.'
+        $bg = @(Get-AppBackground)
+        if ($bg.Count -gt 0) { $t += $nl + $nl + 'Заедно с него спират: ' + ($bg -join ', ') + '.' }
+        if ([System.Windows.MessageBox]::Show($t, 'PC Optimizer', 'YesNo', 'Question', 'No') -ne 'Yes') { return }
+        $q = 'Да изтрия ли и запазените данни - отчетите, логовете и архива за връщане?' + $nl + $nl + 'Без архива вече няма как да върнеш промените по Windows с „История и връщане“. Ако не си сигурен, избери „Не“.'
+        $data = ([System.Windows.MessageBox]::Show($q, 'PC Optimizer', 'YesNo', 'Warning', 'No') -eq 'Yes')
+        $bad = @(Remove-App -Data:$data)
+        if ($bad.Count -eq 0) { [void][System.Windows.MessageBox]::Show(('PC Optimizer е премахнат.{0}' -f $(if ($data) { '' } else { ' Данните остават в ' + $script:AppDir + '.' })), 'PC Optimizer', 'OK', 'Information') }
+        else { [void][System.Windows.MessageBox]::Show(('PC Optimizer е премахнат, но не всичко стана:' + $nl + ($bad -join $nl)), 'PC Optimizer', 'OK', 'Warning') }
+    } finally { try { $mutex.ReleaseMutex() } catch { } }
+}
+
+function Invoke-ProbeMode {
+    # Пробно пускане преди обновяване: файлът вече е прочетен; тук - прозорецът и вградените части. Нищо не се показва и не се променя.
+    try {
+        Add-Type -AssemblyName @('PresentationFramework', 'PresentationCore', 'WindowsBase') -ErrorAction Stop
+        $w = New-GuiWindowFromXaml (Get-GuiPalette)
+        if (-not $w.FindName('HomeView') -or @($script:GuiActions).Count -lt 5) { throw 'прозорецът е непълен' }
+        foreach ($s in @($script:GuiWorkerBootstrap)) { [void][scriptblock]::Create($s) }
+        return 44
+    } catch { return 45 }
+}
+
+function Start-AppUpdateFlow {
+    # -Go: човекът вече е видял какво е новото и е натиснал „Обнови“
+    param([switch]$Go)
+    Say ' ═══════════════ НОВА ВЕРСИЯ НА ПРОГРАМАТА ═══════════════' White
+    if (-not (Test-AppCanUpdate)) { Say ' Това копие се пуска от планираните задачи. Отвори програмата от иконата ѝ и опитай пак.' Yellow; return }
+    Say ' Питам GitHub коя е последната версия...' Cyan
+    $r = Find-AppUpdate -Url $script:UpdateUrl -Current $script:AppVersion -Bad @()
+    if (-not $r.Ok) {
+        Say (' Не успях да проверя: {0}' -f $r.Message) Yellow
+        Say ' Провери интернета и опитай пак. Програмата работи и без това.' Gray
+        return
+    }
+    Set-UpdateConfig @{ Checked = (Get-Date).ToString('dd.MM.yyyy HH:mm'); Latest = $r.Version }
+    if (-not $r.Newer) { Say (' Имаш последната версия ({0}).' -f $script:AppVersion) Green; $sync.News = 'none'; return }
+    Say (' Има нова версия: {0} (твоята е {1})' -f $r.Version, $script:AppVersion) White
+    foreach ($n in $r.Notes) { Say ('  ' + $n) Gray }
+    if (-not $Go -and -not (Confirm-Ask ('Да обновя ли PC Optimizer до {0}? Отнема около минута и програмата се отваря наново.' -f $r.Version))) { Say ' Добре - остава сегашната версия.' Gray; return }
+    try {
+        $dir = Join-Path $script:UpdateDir $r.Version
+        $ready = $true
+        foreach ($f in $r.Manifest.Files) { $x = Join-Path $dir $f.Name; if (-not (Test-Path -LiteralPath $x) -or (Get-FileSha $x) -ne $f.Sha) { $ready = $false } }
+        if (-not $ready) {
+            Say ' Тегля новата версия...' Cyan
+            $dir = Save-AppUpdate -Url $script:UpdateUrl -Manifest $r.Manifest -Root $script:UpdateDir
+            Say '  Изтеглена, отпечатъкът на всеки файл съвпада' Green
+        }
+        Say ' Пробвам я на този компютър, преди да сменя нещо...' Cyan
+        Test-AppScript -File (Join-Path $dir 'PCOptimizer.ps1') -Version $r.Version -Exe (Get-PowerShellExe)
+        Say '  Пробното пускане мина' Green
+        Say ' Запазвам сегашната версия и слагам новата...' Cyan
+        Publish-AppUpdate -Version $r.Version -Notes $r.Notes
+    } catch {
+        Say (' Обновяването не стана: {0}.' -f ([string]$_.Exception.Message).TrimEnd('.')) Red
+        Say (' Нищо не е сменено - остава версия {0}.' -f $script:AppVersion) Gray
+        return
+    }
+    Say (' Готово. Отварям версия {0}...' -f $r.Version) Green
+    $sync.Relaunch = @{ File = $script:ScriptPath; Extra = '' }
+}
+
+function Start-AppInstallFlow {
+    Say ' ═══════════════ ИНСТАЛИРАНЕ НА ПРОГРАМАТА ═══════════════' White
+    if (Test-AppInstalled) { Say ' Подновявам иконите и записа в Windows...' Cyan; Install-App; Say ' Готово.' Green; return }
+    $main = Join-Path $script:InstallDir 'PCOptimizer.ps1'
+    $have = ''; if (Test-Path -LiteralPath $main) { $have = Get-ScriptVersion $main }
+    if ($have -and (Test-NewerVersion $have $script:AppVersion)) {
+        if (-not (Confirm-Ask ('Инсталираната версия ({0}) е по-нова от тази ({1}). Да я сменя ли с по-старата?' -f $have, $script:AppVersion))) { Say ' Нищо не е сменено.' Gray; return }
+    }
+    Say ' Инсталирам...' Cyan
+    Install-App
+    Set-UpdateConfig @{ NoInvite = $true }
+    $sync.News = 'none'
+    Say ' Готово. Папката, от която я пусна сега, вече не е нужна - запази я за флашка или я изтрий.' Green
+    if (Confirm-Ask 'PC Optimizer е инсталиран. Да отворя ли инсталираната програма вместо тази?') { $sync.Relaunch = @{ File = $main; Extra = '' } }
+}
+
+function Start-AppBackFlow {
+    Say ' ═══════════════ ПРЕДИШНАТА ВЕРСИЯ ═══════════════' White
+    $c = Get-UpdateConfig
+    if (-not $c.Previous) { Say ' Няма запазена предишна версия.' Yellow; return }
+    if (-not (Confirm-Ask ('Да върна ли версия {0}? Версия {1} повече няма да се предлага - чак следващата след нея.' -f $c.Previous.Version, $script:AppVersion))) { Say ' Нищо не е сменено.' Gray; return }
+    try { $v = Restore-AppPrevious } catch { Say (' Не стана: {0}.' -f $_.Exception.Message) Red; return }
+    Say (' Готово. Отварям версия {0}...' -f $v) Green
+    $sync.Relaunch = @{ File = $script:ScriptPath; Extra = '' }
+}
+
+function Start-AppRemoveFlow {
+    Say ' ═══════════════ ПРЕМАХВАНЕ ═══════════════' White
+    $main = Join-Path $script:InstallDir 'PCOptimizer.ps1'
+    if (-not (Test-Path -LiteralPath $main)) { Say ' PC Optimizer не е инсталиран на този компютър.' Yellow; return }
+    Say ' Затварям програмата и отварям премахването - ще те попита, преди да изтрие каквото и да е.' Cyan
+    $sync.Relaunch = @{ File = $main; Extra = '-Uninstall' }
+}
+
+function Update-AppItem {
+    param($It)
+    $c = Get-UpdateConfig
+    switch ([string]$It.Kind) {
+        'mode' { $It.Cur = [string]$c.Mode; $It.State = @{ ask = 'Проверява при всяко пускане и те пита'; auto = 'Тегли новата версия сама и я слага, щом затвориш програмата'; off = 'Не проверява - натискай „Провери сега“' }[[string]$c.Mode] }
+    }
+}
+
+function Set-AppTarget {
+    param($It, [string]$Value)
+    if ([string]$It.Kind -eq 'mode') { Set-UpdateConfig @{ Mode = $Value }; if ($Value -ne 'auto') { $script:StagedVersion = '' }; Update-AppItem $It }
+}
+
+function Get-AppItems {
+    $c = Get-UpdateConfig
+    $main = Join-Path $script:InstallDir 'PCOptimizer.ps1'
+    $have = ''; if (Test-Path -LiteralPath $main) { $have = Get-ScriptVersion $main }
+    $i1 = @{ Id = 'inst'; Cat = 'main'; Mod = 'app'; Kind = 'inst'; Glyph = 0xE896; Prio = 0; Title = 'Инсталиране'; Opts = @(); Cur = ''; What = '' }
+    if (Test-AppInstalled) {
+        $i1.State = ('Инсталирана е в {0}' -f $script:InstallDir)
+        $i1.What = 'Отваря се от иконата на работния плот или от менюто „Старт“. „Премахни“ пита, преди да изтрие нещо.'
+        $i1.Actions = @(@('Поднови иконите', 'go:appinstall'), @('Премахни', 'go:appremove'))
+    } elseif ($have) {
+        $i1.State = ('Сега работиш с копие от {0}. Инсталирана е версия {1}.' -f (Get-SelfDir), $have)
+        $i1.What = 'Отвори програмата от иконата ѝ, за да ползваш инсталираната.'
+        $i1.Actions = @(@($(if (Test-NewerVersion $script:AppVersion $have) { 'Обнови инсталираната до ' + $script:AppVersion } else { 'Инсталирай тази версия' }), 'go:appinstall'), @('Премахни инсталираната', 'go:appremove'))
+    } else {
+        $i1.State = ('Не е инсталирана - работи от {0}' -f (Get-SelfDir))
+        $i1.What = 'Слага я в Program Files с икона на работния плот и в менюто „Старт“. Маха се от „Приложения“ в Windows. Копието на флашка продължава да работи и без инсталиране.'
+        $i1.Actions = @(, @('Инсталирай', 'go:appinstall'))
+    }
+    $when = 'Още не е проверявано за нова версия.'
+    if ($c.Checked) { $when = ('Последна проверка: {0}.' -f $c.Checked) }
+    if ($c.Latest -and (Test-NewerVersion ([string]$c.Latest) $script:AppVersion)) { $when += (' В GitHub е версия {0}.' -f $c.Latest) }
+    $i2 = @{ Id = 'upd'; Cat = 'main'; Mod = 'app'; Kind = 'upd'; Glyph = 0xE895; Prio = 0; Title = ('Твоята версия е {0}' -f $script:AppVersion); State = $when; Opts = @(); Cur = ''
+        What = 'Новата версия се тегли от GitHub, проверява се дали е цяла и се пробва на компютъра, преди да смени старата.'; Actions = @(, @('Провери сега', 'go:appcheck')) }
+    $rd = Join-Path (Get-SelfDir) 'README.txt'
+    if (Test-Path -LiteralPath $rd) { $i2.Actions += , @('Какво е новото', ('open:' + $rd)) }
+    $i3 = @{ Id = 'mode'; Cat = 'main'; Mod = 'app'; Kind = 'mode'; Glyph = 0xE72C; Prio = 0; Title = 'Обновяване'; State = ''; Actions = @()
+        What = 'При проверката към GitHub не се изпраща нищо за теб или за компютъра.'; Opts = @(@('ask', 'Питай ме'), @('auto', 'Обновявай сама'), @('off', 'Не проверявай')); Cur = 'ask' }
+    Update-AppItem $i3
+    $items = @($i2, $i3, $i1)
+    if (-not (Test-AppInstalled)) { $items = @($i1, $i2, $i3) }
+    if ($c.Previous -and (Test-SameDir ([string]$c.Previous.Target) (Get-SelfDir))) {
+        $items += @{ Id = 'back'; Cat = 'main'; Mod = 'app'; Kind = 'back'; Glyph = 0xE7A7; Prio = 0; Title = 'Предишната версия'; State = ('Запазена е версия {0}' -f $c.Previous.Version); Opts = @(); Cur = ''
+            What = 'Ако нещо в новата не ти харесва, върни старата. Настройките и архивът за връщане остават.'; Actions = @(, @(('Върни {0}' -f $c.Previous.Version), 'go:appback')) }
+    }
+    return $items
+}
+
+function Start-AppVersionFlow {
+    Say ' ═══════════════ ИНСТАЛИРАНЕ И ОБНОВЯВАНЕ ═══════════════' White
+    $data = @{ Title = 'Инсталиране и обновяване'; Intro = ''; Metrics = $null; Prio = @{}; LockedLabel = ''; SizeLabel = ''; NoUsedFilter = $true; Icons = ''
+        Cats = @(, @('main', 'PC Optimizer')); Items = @(Get-AppItems); BarText = 'Натисни желаното - прилага се веднага.'; BarNote = 'Ако нова версия не тръгне, старата се връща сама при следващото пускане.' }
+    $null = Request-GuiCards -Mode 'opts' -Data $data
+    Say ' Готово.' Green
+}
+
+# ============================================================================
 #  Старт
 # ============================================================================
 function Show-ExitMessage {
@@ -24877,6 +26961,7 @@ function Show-ExitMessage {
 }
 
 function Main {
+    if ($script:IsProbe) { exit (Invoke-ProbeMode) }
     if ($script:IsSaveLog) { Invoke-SaveLogMode; return }
     if (-not (Test-IsAdmin)) {
         if ($script:IsAuto) { exit 1 }
@@ -24884,6 +26969,7 @@ function Main {
         Start-Elevated
         return
     }
+    if ($script:IsUninstall) { Invoke-UninstallMode; return }
 
     try { Move-LegacyAppData } catch { }
     Initialize-AppDir
@@ -24914,12 +27000,18 @@ function Main {
                 return
             }
         }
+        if ($gui -and (Test-AppPending)) { $script:Relaunch = @{ File = $script:ScriptPath; Extra = '' }; return }
         if ($gui) { Start-NativeBuild; Start-GuiEarlyWorker }
         else { Start-DiagSession -Mode $(if ($script:IsAuto) { 'по график' } elseif ($script:IsConsole) { 'текстов режим' } else { 'прозорец' }) }
         $guiDone = $false
         if ($gui) {
             $guiDone = Start-GuiSafe -InitialAction (Get-GuiInitialAction)
+            if (-not $guiDone -and (Test-AppPending -Failed)) { $script:Relaunch = @{ File = $script:ScriptPath; Extra = '' }; return }
             if (-not $guiDone) { Start-DiagSession -Mode 'текстов режим'; Sync-Background }
+            elseif ($script:StagedVersion -and -not $script:Relaunch) {
+                # „Обновявай сама“: вече изтеглената и пробвана версия се слага при затваряне
+                try { Publish-AppUpdate -Version $script:StagedVersion -Notes $script:StagedNotes } catch { Write-Log ('Новата версия не се сложи при затваряне: ' + $_.Exception.Message) 'WARN' }
+            }
         }
         if ($guiDone) {
             # всичко е станало в прозореца
@@ -24979,6 +27071,7 @@ function Main {
     } finally {
         if ($owned) { Stop-DiagSession }
         if ($mutex -and $owned) { try { $mutex.ReleaseMutex() } catch { } }
+        if ($script:Relaunch) { try { Start-AppProcess -File $script:Relaunch.File -Extra $script:Relaunch.Extra } catch { Show-ExitMessage ('Не успях да отворя програмата наново: {0}. Пусни я от иконата ѝ.' -f $_.Exception.Message) } }
         if ($script:ForceExit) { [Environment]::Exit(0) }
     }
 }

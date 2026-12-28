@@ -2,3 +2,4 @@
 *.ps1 -text
 *.bat -text
 README.txt -text
+update.json -text
